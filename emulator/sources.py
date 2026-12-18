@@ -85,6 +85,8 @@ def synthetic_source(devices: int = 50, hours: int = 24, interval_min: int = 15,
     """Plausible PM2.5 / PM10 streams with a diurnal cycle. Use when no real data is available."""
     rng = random.Random(seed)
     start = start or datetime(2026, 1, 1, tzinfo=timezone.utc)
+    if start.tzinfo is None:
+        start = start.replace(tzinfo=timezone.utc)
     city_names = list(CITIES)
     fleet = []
     for d in range(devices):

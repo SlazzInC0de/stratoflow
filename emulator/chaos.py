@@ -145,7 +145,6 @@ class ChaosEngine:
         """Yield wire packets (JSON strings) for a stream of readings."""
         c, rng = self.config, self.rng
         for reading in readings:
-            self._clock += 1
             self.manifest.readings += 1
 
             if rng.random() < c.malformed_rate:
@@ -161,6 +160,7 @@ class ChaosEngine:
                 self._offline[device] = [0, []]
                 self.manifest.dropouts += 1
 
+            self._clock += len(packets)  # delays are measured in packets generated
             if device in self._offline:
                 state = self._offline[device]
                 state[0] += 1

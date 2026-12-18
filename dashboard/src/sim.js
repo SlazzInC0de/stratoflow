@@ -124,7 +124,8 @@ export class Simulation {
     const roll = this.rng()
     // "late" means delayed by more than the allowed lateness, i.e. 2+ reporting cycles
     const cycleMs = (this.devices.length / this.rate) * 1000
-    if (roll < r.late) this.held.push([now + Math.min(9000, Math.max(1500, cycleMs * (2.5 + this.rng() * 2))), packet])
+    // no fixed cap: a hold shorter than two cycles would not actually be late
+    if (roll < r.late) this.held.push([now + Math.max(1500, cycleMs * (2.5 + this.rng() * 2)), packet])
     else if (roll < r.late + r.reorder) this.held.push([now + 80 + this.rng() * 400, packet])
     else this.arrive(packet, now)
   }
@@ -257,7 +258,8 @@ export class Simulation {
 
   simTimeLabel() {
     const d = new Date(this.clock + 5.5 * 3600_000)
-    return `${d.getUTCDate()} Jan, ${String(d.getUTCHours()).padStart(2, '0')}:${String(d.getUTCMinutes()).padStart(2, '0')} IST`
+    const month = d.toLocaleString('en-IN', { month: 'short', timeZone: 'UTC' })
+    return `${d.getUTCDate()} ${month}, ${String(d.getUTCHours()).padStart(2, '0')}:${String(d.getUTCMinutes()).padStart(2, '0')} IST`
   }
 }
 

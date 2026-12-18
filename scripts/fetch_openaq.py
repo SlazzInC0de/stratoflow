@@ -21,9 +21,10 @@ import argparse
 import gzip
 import io
 import sys
+import time
 from datetime import date, timedelta
 from pathlib import Path
-from urllib.error import HTTPError
+from urllib.error import HTTPError, URLError
 from urllib.request import urlopen
 
 import pandas as pd
@@ -36,15 +37,26 @@ def day_url(location_id: int, day: date) -> str:
             f"location-{location_id}-{day:%Y%m%d}.csv.gz")
 
 
-def fetch_day(location_id: int, day: date) -> pd.DataFrame | None:
-    try:
-        with urlopen(day_url(location_id, day), timeout=30) as resp:
-            raw = gzip.decompress(resp.read())
-    except HTTPError as err:
-        if err.code in (403, 404):  # no file for that day
-            return None
-        raise
-    return pd.read_csv(io.BytesIO(raw))
+def fetch_day(location_id: int, day: date, attempts: int = 3) -> pd.DataFrame | None:
+    """One day's CSV, or None if the archive has no file for it. Transient
+    failures are retried; a day that keeps failing is skipped with a warning."""
+    url = day_url(location_id, day)
+    if not url.startswith("https://"):
+        raise ValueError(f"refusing non-https URL: {url}")
+    for attempt in range(1, attempts + 1):
+        try:
+            with urlopen(url, timeout=30) as resp:  # nosec B310: fixed https URL
+                return pd.read_csv(io.BytesIO(gzip.decompress(resp.read())))
+        except HTTPError as err:
+            if err.code in (403, 404):  # no file for that day
+                return None
+            error = err
+        except (URLError, TimeoutError, OSError) as err:
+            error = err
+        if attempt < attempts:
+            time.sleep(2 ** attempt)
+    print(f"[warn] station {location_id} {day}: skipped after {attempts} tries ({error})", file=sys.stderr)
+    return None
 
 
 def parse_station(spec: str) -> tuple[int, str]:
@@ -60,21 +72,25 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--out", default="data/openaq")
     args = p.parse_args(argv)
 
+    try:
+        stations = [parse_station(spec) for spec in args.station]  # fail fast on a typo
+    except ValueError:
+        p.error("--station must look like 12345:Delhi")
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
-    for spec in args.station:
-        sid, city = parse_station(spec)
+    for sid, city in stations:
+        path = out / f"station_{sid}.csv"
         frames = []
         for i in range(args.days):
             df = fetch_day(sid, args.start + timedelta(days=i))
             if df is not None:
                 frames.append(df)
         if not frames:
+            path.unlink(missing_ok=True)  # don't leave an older run's file to be replayed
             print(f"[skip] station {sid}: no data in range", file=sys.stderr)
             continue
         data = pd.concat(frames, ignore_index=True)
         data["city"] = city
-        path = out / f"station_{sid}.csv"
         data.to_csv(path, index=False)
         print(f"[ok] station {sid} ({city}): {len(data):,} rows -> {path}")
     return 0

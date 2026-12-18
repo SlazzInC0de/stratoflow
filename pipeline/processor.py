@@ -8,10 +8,13 @@ For each batch of raw packets (one Event Hubs trigger invocation):
    a retry rewrites the same rows instead of losing them.
 3. Flag late events (event time behind the high-water mark minus the allowed
    lateness) and out-of-order events (seq below the device's highest seen).
-   Late events are still landed, in the partition of the day they happened.
+   Both are judged against the state recorded when the batch first ran, so a
+   retry flags the same rows. Late events are still landed, in the partition
+   of the day they happened.
 4. Write Parquet partitioned by event date and city, with a deterministic file
    name per batch so re-processing overwrites instead of duplicating.
-5. Only then commit the dedup keys and advance the high-water mark.
+5. Only then commit the dedup keys and move the watermark and per-device
+   maxima forward (never back, even with concurrent workers).
 """
 
 from __future__ import annotations
@@ -36,11 +39,13 @@ def city_slug(city: str) -> str:
 
 
 def batch_id_for(packets: list[str]) -> str:
-    h = hashlib.sha1()
+    """Content hash of a batch; length-prefixed so packet boundaries cannot be confused."""
+    h = hashlib.sha256()
     for p in packets:
-        h.update(p.encode("utf-8", "replace"))
-        h.update(b"\n")
-    return h.hexdigest()[:16]
+        data = p.encode("utf-8", "replace")
+        h.update(len(data).to_bytes(8, "big"))
+        h.update(data)
+    return h.hexdigest()[:32]
 
 
 @dataclass
@@ -65,20 +70,32 @@ class StreamProcessor:
         self.store = store
         self.writer = writer
         self.allowed_lateness = allowed_lateness
-        self._max_seq: dict[str, int] = {}
-        self._last_batch: tuple[str, dict[str, int]] | None = None  # (batch_id, max_seq before it)
 
     def process_batch(self, packets: list[str], batch_id: str | None = None,
                       received_at: datetime | None = None) -> BatchResult:
         batch_id = batch_id or batch_id_for(packets)
-        received_at = received_at or datetime.now(timezone.utc)
         result = BatchResult(batch_id=batch_id, received=len(packets))
         reasons: dict[str, int] = defaultdict(int)
 
+        # 0. the state this batch starts from; a retry reuses the first attempt's context
+        devices = set()
+        parsed = [validate(raw) for raw in packets]
+        for rec, _ in parsed:
+            if rec is not None:
+                devices.add(rec["device_id"])
+        ctx = self.store.get_batch_context(batch_id)
+        if ctx is None:
+            wm = self.store.get_watermark()
+            ctx = {"received_at": (received_at or datetime.now(timezone.utc)).isoformat(),
+                   "watermark": wm.isoformat() if wm else None,
+                   "max_seq": self.store.get_device_max(devices)}
+            self.store.save_batch_context(batch_id, ctx)
+            ctx = self.store.get_batch_context(batch_id) or ctx  # another worker may have won the race
+        received_at = datetime.fromisoformat(ctx["received_at"])
+
         # 1. validate
         records, dead = [], []
-        for raw in packets:
-            rec, reason = validate(raw)
+        for raw, (rec, reason) in zip(packets, parsed):
             if rec is None:
                 reasons[reason] += 1
                 dead.append({"received_at": received_at.isoformat(), "reason": reason, "raw": raw})
@@ -98,26 +115,17 @@ class StreamProcessor:
             seen.add(key)
             fresh.append(r)
 
-        # 3. lateness and ordering
-        state = self.store.get_watermark()
-        if state is None:
-            start = None
-        elif state["batch"] == batch_id:  # retry of the last batch: same starting point
-            start = state["prev"]
-        else:
-            start = state["value"]
-        high_water = start
-        if self._last_batch and self._last_batch[0] == batch_id:
-            self._max_seq = dict(self._last_batch[1])
-        self._last_batch = (batch_id, dict(self._max_seq))
+        # 3. lateness and ordering, judged against the batch's starting context
+        high_water = datetime.fromisoformat(ctx["watermark"]) if ctx["watermark"] else None
+        max_seq = {d: int(v) for d, v in ctx["max_seq"].items()}
         for r in fresh:
             et = r["event_time"]
             r["is_late"] = bool(high_water is not None and et < high_water - self.allowed_lateness)
             if high_water is None or et > high_water:
                 high_water = et
-            prev = self._max_seq.get(r["device_id"], 0)
+            prev = max_seq.get(r["device_id"], 0)
             r["is_out_of_order"] = r["seq"] < prev
-            self._max_seq[r["device_id"]] = max(prev, r["seq"])
+            max_seq[r["device_id"]] = max(prev, r["seq"])
         result.late = sum(r["is_late"] for r in fresh)
         result.out_of_order = sum(r["is_out_of_order"] for r in fresh)
 
@@ -143,10 +151,11 @@ class StreamProcessor:
             self.writer.write(path, ("\n".join(json.dumps(d) for d in dead) + "\n").encode())
             result.files.append(path)
 
-        # 5. commit only after the data is safely written
+        # 5. commit only after the data is safely written; state only moves forward
         self.store.commit([(r["device_id"], r["seq"]) for r in fresh], batch_id)
         if high_water is not None:
-            self.store.set_watermark(high_water, start, batch_id)
+            self.store.advance_watermark(high_water)
+        self.store.advance_device_max({r["device_id"]: max_seq[r["device_id"]] for r in fresh})
 
         result.landed = len(fresh)
         result.dead_lettered = len(dead)

@@ -43,7 +43,7 @@ class Reading:
     @property
     def event_id(self) -> str:
         raw = f"{self.device_id}:{self.seq}".encode()
-        return hashlib.sha1(raw).hexdigest()[:16]
+        return hashlib.sha256(raw).hexdigest()[:32]  # 128 bits: no collisions at fleet scale
 
     def to_payload(self, sent_time: datetime | None = None) -> dict:
         body = asdict(self)

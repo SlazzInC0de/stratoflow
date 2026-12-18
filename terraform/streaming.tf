@@ -49,13 +49,18 @@ resource "azurerm_storage_table" "dedup" {
   storage_account_name = azurerm_storage_account.main.name
 }
 
+# Free_F1 allows about 20k messages a day. The Function sends one message per
+# Event Hubs batch, so at ~2 batches/s that lasts a few hours of load testing.
+# Switch signalr_sku to "Standard_S1" for longer runs. The browser's first call
+# goes to the Function App's /api/negotiate, so the Function App needs the same
+# origins in its own CORS list (az functionapp cors add, see the README).
 resource "azurerm_signalr_service" "live" {
   name                = var.signalr_name
   resource_group_name = azurerm_resource_group.main.name
   location            = var.location
 
   sku {
-    name     = "Free_F1"
+    name     = var.signalr_sku
     capacity = 1
   }
 

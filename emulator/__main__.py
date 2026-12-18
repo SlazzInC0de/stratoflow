@@ -50,8 +50,12 @@ def run(args: argparse.Namespace) -> dict:
         readings = replay_source(files, replicas=args.replicas, seed=args.seed)
     else:
         readings = synthetic_source(devices=args.devices, hours=args.hours, seed=args.seed)
-    if args.max_readings:
+    if args.max_readings is not None:
+        if args.max_readings < 0:
+            raise SystemExit("--max-readings must be >= 0")
         readings = islice(readings, args.max_readings)
+    if args.rate < 0:
+        raise SystemExit("--rate must be >= 0 (0 means as fast as possible)")
 
     config = ChaosConfig.parse(args.chaos)
     config.seed = args.seed
@@ -67,6 +71,8 @@ def run(args: argparse.Namespace) -> dict:
                 now = time.perf_counter()
                 if next_send > now:
                     time.sleep(next_send - now)
+                else:
+                    next_send = now  # fell behind (slow source or sink): don't burst to catch up
                 next_send += interval
             sink.send(packet)
     finally:

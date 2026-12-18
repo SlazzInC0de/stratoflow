@@ -4,21 +4,28 @@
 -- 1. Readings view with partition columns exposed.
 --    filepath(1) = date, filepath(2) = city. Filtering on these prunes whole
 --    folders before any bytes are read, which is what Synapse bills on.
---    ROW_NUMBER keeps one row per event_id as a belt-and-braces guard; the
---    pipeline already lands zero duplicates, this only matters after a crash
---    between a write and its commit.
+--    No window functions here: anything computed across the whole lake would
+--    force a full scan before the caller's filters apply. The pipeline already
+--    lands each reading once (see pipeline/processor.py).
 CREATE OR ALTER VIEW dbo.readings AS
+SELECT
+    r.*,
+    CAST(r.filepath(1) AS DATE) AS event_date,
+    r.filepath(2)               AS city
+FROM OPENROWSET(
+    BULK 'https://stratoflowdata.dfs.core.windows.net/lake/readings/date=*/city=*/*.parquet',
+    FORMAT = 'PARQUET'
+) AS r;
+GO
+
+-- 1b. Belt-and-braces variant that drops duplicate event_ids, for audits only.
+--     It ranks across the whole lake, so it scans everything: never point a
+--     dashboard at it.
+CREATE OR ALTER VIEW dbo.readings_dedup_audit AS
 SELECT *
 FROM (
-    SELECT
-        r.*,
-        CAST(r.filepath(1) AS DATE)  AS event_date,
-        r.filepath(2)                AS city,
-        ROW_NUMBER() OVER (PARTITION BY r.event_id ORDER BY r.ingest_time) AS rn
-    FROM OPENROWSET(
-        BULK 'https://stratoflowdata.dfs.core.windows.net/lake/readings/date=*/city=*/*.parquet',
-        FORMAT = 'PARQUET'
-    ) AS r
+    SELECT r.*, ROW_NUMBER() OVER (PARTITION BY r.event_id ORDER BY r.ingest_time) AS rn
+    FROM dbo.readings AS r
 ) AS d
 WHERE d.rn = 1;
 GO
@@ -43,7 +50,7 @@ SELECT
     COUNT(*)                                            AS readings,
     SUM(CASE WHEN is_late = 1 THEN 1 ELSE 0 END)        AS late_readings,
     SUM(CASE WHEN is_out_of_order = 1 THEN 1 ELSE 0 END) AS out_of_order,
-    AVG(DATEDIFF(second, event_time, ingest_time))      AS avg_ingest_lag_s
+    AVG(CAST(DATEDIFF(second, event_time, ingest_time) AS FLOAT)) AS avg_ingest_lag_s
 FROM dbo.readings
 WHERE event_date >= '2026-01-01'
 GROUP BY event_date, city

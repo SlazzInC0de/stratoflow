@@ -67,6 +67,7 @@ export class SensorMap {
     sun.castShadow = true
     sun.shadow.mapSize.set(2048, 2048)
     Object.assign(sun.shadow.camera, { left: -24, right: 24, top: 24, bottom: -24, near: 1, far: 70 })
+    sun.shadow.camera.updateProjectionMatrix()
     this.scene.add(sun)
 
     const sea = new THREE.Mesh(new THREE.PlaneGeometry(140, 140),
@@ -128,6 +129,8 @@ export class SensorMap {
     if (this.pillars) {
       this.scene.remove(this.pillars)
       this.pillars.geometry.dispose()
+      this.pillars.material.dispose()
+      this.pillars.dispose()
     }
     const n = this.sim.devices.length
     const size = n > 900 ? 0.16 : n > 400 ? 0.2 : 0.26
@@ -139,7 +142,11 @@ export class SensorMap {
     this.pillars.instanceMatrix.setUsage(THREE.DynamicDrawUsage)
     this.heights = new Float32Array(n).fill(0.05)
     this.scene.add(this.pillars)
-    this.selectRing?.removeFromParent()
+    if (this.selectRing) {
+      this.selectRing.removeFromParent()
+      this.selectRing.geometry.dispose()
+      this.selectRing.material.dispose()
+    }
     this.selectRing = new THREE.Mesh(new THREE.RingGeometry(0.32, 0.42, 32),
       new THREE.MeshBasicMaterial({ color: 0x17262e, side: THREE.DoubleSide }))
     this.selectRing.rotation.x = -Math.PI / 2

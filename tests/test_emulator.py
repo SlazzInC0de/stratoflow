@@ -7,24 +7,14 @@ import pytest
 
 from emulator.__main__ import main as cli_main
 from emulator.chaos import ChaosConfig, ChaosEngine
-from emulator.models import PARAMETER_UNITS
 from emulator.sources import replay_source, synthetic_source
+from pipeline.validation import validate
 from scripts.fetch_openaq import day_url, parse_station
-
-REQUIRED = {"event_id", "device_id", "seq", "sensor_type", "value", "event_time"}
 
 
 def parse_valid(packet: str):
-    """Mirror of what the pipeline will accept; returns the payload or None."""
-    try:
-        body = json.loads(packet)
-    except json.JSONDecodeError:
-        return None
-    if not REQUIRED <= body.keys() or body["sensor_type"] not in PARAMETER_UNITS:
-        return None
-    if not isinstance(body["value"], (int, float)):
-        return None
-    return body
+    """What the real pipeline validator accepts; returns the record or None."""
+    return validate(packet)[0]
 
 
 def readings(n_devices=20, hours=12):
@@ -197,3 +187,68 @@ def test_eventhub_sink_batches_with_sdk_mocked(monkeypatch):
     assert [p for batch in sent[:-1] for p in batch] == [f"p{i}" for i in range(7)]
     with pytest.raises(ValueError):
         make_sink("kafka")
+
+
+def test_jsonl_sink_creates_parent_folder(tmp_path):
+    from emulator.sinks import make_sink
+    sink = make_sink(f"jsonl:{tmp_path}/a/b/stream.jsonl")
+    sink.send("x")
+    sink.close()
+    assert (tmp_path / "a/b/stream.jsonl").read_text() == "x\n"
+
+
+def test_eventhub_sink_never_resends_after_partial_failure(monkeypatch):
+    import sys
+    import types
+
+    sent, fail = [], {"on": 2}
+
+    class FakeBatch(list):
+        def add(self, event):
+            if len(self) >= 2:
+                raise ValueError("full")
+            self.append(event)
+
+    class FakeClient:
+        @classmethod
+        def from_connection_string(cls, conn, eventhub_name):
+            return cls()
+
+        def create_batch(self):
+            return FakeBatch()
+
+        def send_batch(self, batch):
+            fail["on"] -= 1
+            if fail["on"] == 0:
+                raise ConnectionError("network blip")
+            sent.extend(batch)
+
+        def close(self):
+            pass
+
+    fake = types.ModuleType("azure.eventhub")
+    fake.EventHubProducerClient, fake.EventData = FakeClient, str
+    monkeypatch.setitem(sys.modules, "azure.eventhub", fake)
+    from emulator.sinks import EventHubSink
+    sink = EventHubSink("c", "h", max_batch=5)
+    for i in range(4):
+        sink.send(f"p{i}")
+    with pytest.raises(ConnectionError):
+        sink.send("p4")       # first sub-batch sent, second fails
+    sink.close()               # retries only what was not sent
+    assert sent == ["p0", "p1", "p2", "p3", "p4"]
+
+
+def test_cli_max_readings_zero_and_bad_rate(tmp_path):
+    stream, manifest = tmp_path / "s.jsonl", tmp_path / "m.json"
+    cli_main(["--devices", "3", "--hours", "1", "--max-readings", "0",
+              "--sink", f"jsonl:{stream}", "--manifest", str(manifest)])
+    assert json.loads(manifest.read_text())["readings"] == 0
+    with pytest.raises(SystemExit):
+        cli_main(["--rate", "-5", "--sink", f"jsonl:{stream}"])
+
+
+def test_synthetic_naive_start_becomes_utc():
+    from datetime import datetime
+    r = next(synthetic_source(devices=1, hours=1, start=datetime(2026, 1, 1)))
+    assert r.event_time.endswith("+00:00")

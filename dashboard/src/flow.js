@@ -50,9 +50,11 @@ export class FlowView {
 
   draw(dt) {
     const { ctx } = this
-    const w = this.canvas.width
-    const h = this.canvas.height
-    ctx.clearRect(0, 0, w, h)
+    // clear the whole backing store in device pixels, whatever the current transform
+    const dpr = Math.min(devicePixelRatio, 2)
+    ctx.setTransform(1, 0, 0, 1, 0, 0)
+    ctx.clearRect(0, 0, this.canvas.width, this.canvas.height)
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0)
     if (!this.nodes) return
     const { sensors, fn, lake, dlq } = this.nodes
 

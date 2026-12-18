@@ -2,9 +2,11 @@
 
 Dead-lettered packets are kept raw, so once the cause is fixed (a new sensor
 alias, a validation bug) they can be pushed through the normal processor
-again. Dedup state is rebuilt from the lake first, so replay never re-lands a
-row that already made it. Replayed DLQ files move to `dlq_archive/`; packets
-that still fail land in a fresh DLQ file with their reason.
+again. Dedup keys, the watermark and per-device sequence maxima are rebuilt
+from the lake first, so replay never re-lands a row that already made it and
+replayed rows are flagged late / out of order like any other. DLQ files move
+to `dlq_archive/` only after the replay batch has been written; packets that
+still fail land in a fresh DLQ file with their reason.
 
     python -m pipeline.replay_dlq --lake out/lake --map-sensor pm2.5_raw=pm25
 """
@@ -29,7 +31,8 @@ def repair(raw: str, sensor_map: dict[str, str]) -> str:
         body = json.loads(raw)
     except json.JSONDecodeError:
         return raw
-    if isinstance(body, dict) and body.get("sensor_type") in sensor_map:
+    sensor = body.get("sensor_type") if isinstance(body, dict) else None
+    if isinstance(sensor, str) and sensor in sensor_map:
         body["sensor_type"] = sensor_map[body["sensor_type"]]
         return json.dumps(body, separators=(",", ":"))
     return raw
@@ -45,18 +48,25 @@ def replay(lake: str | Path, sensor_map: dict[str, str] | None = None) -> dict:
     readings = lake / "readings"
     if readings.exists():
         t = ds.dataset(readings, format="parquet", partitioning="hive").to_table(
-            columns=["device_id", "seq", "batch_id"])
-        for device, seq, batch in zip(*(t.column(c).to_pylist() for c in ("device_id", "seq", "batch_id"))):
+            columns=["device_id", "seq", "batch_id", "event_time"])
+        devices, seqs, batches = (t.column(c).to_pylist() for c in ("device_id", "seq", "batch_id"))
+        maxima: dict[str, int] = {}
+        for device, seq, batch in zip(devices, seqs, batches):
             store.commit([(device, seq)], batch)
+            maxima[device] = max(maxima.get(device, 0), seq)
+        store.advance_device_max(maxima)
+        if t.num_rows:
+            store.advance_watermark(max(t.column("event_time").to_pylist()))
 
     packets = []
     for f in dlq_files:
         packets += [repair(json.loads(line)["raw"], sensor_map or {}) for line in f.open() if line.strip()]
+
+    res = StreamProcessor(store, LocalWriter(lake)).process_batch(packets)
+    for f in dlq_files:  # archive only once the replay is safely written
         target = lake / "dlq_archive" / f.relative_to(lake / "dlq")
         target.parent.mkdir(parents=True, exist_ok=True)
         f.rename(target)
-
-    res = StreamProcessor(store, LocalWriter(lake)).process_batch(packets)
     return {"replayed": len(packets), "recovered": res.landed, "duplicates_skipped": res.duplicates,
             "still_failing": res.dead_lettered, "reasons": res.reasons}
 

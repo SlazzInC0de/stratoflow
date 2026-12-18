@@ -4,14 +4,14 @@
 
 ### Fault-tolerant air-quality data pipeline on Azure
 
-**A fleet of sensors streams through Event Hubs into a partitioned lake that never loses a reading and never counts one twice, even when the network misbehaves.**
+**A fleet of sensors streams through Event Hubs into a partitioned lake built not to lose a reading or count one twice, even when the network misbehaves and batches are retried.**
 
 [![CI](https://github.com/SlazzInC0de/stratoflow/actions/workflows/deploy.yml/badge.svg)](https://github.com/SlazzInC0de/stratoflow/actions/workflows/deploy.yml)
 ![Python](https://img.shields.io/badge/Python-3.13-0f172a?logo=python&logoColor=3776AB)
 ![Azure Functions](https://img.shields.io/badge/Azure_Functions-0f172a?logo=azurefunctions&logoColor=0062AD)
 ![Terraform](https://img.shields.io/badge/Terraform-0f172a?logo=terraform&logoColor=844FBA)
 ![Synapse](https://img.shields.io/badge/Synapse_Serverless_SQL-0f172a?logo=microsoftazure&logoColor=0078D4)
-![Coverage](https://img.shields.io/badge/coverage-91%25-22c55e)
+![Coverage](https://img.shields.io/badge/coverage-92%25-22c55e)
 ![Event Hubs](https://img.shields.io/badge/Event_Hubs-0f172a?logo=microsoftazure&logoColor=0078D4)
 ![License](https://img.shields.io/badge/License-MIT-22d3ee)
 
@@ -28,13 +28,13 @@
 | | |
 |---|---|
 | 🛰️ **Real data, real faults** | An emulator replays OpenAQ air-quality data from thousands of virtual sensors and injects duplicates, reordering, late packets, corrupt payloads and dropouts. |
-| 🎯 **No loss, no double counting** | Under chaos and forced batch retries, 190,077 of 190,077 valid readings landed, 0 duplicates, all 1,923 bad packets dead-lettered, checked against the emulator's ground-truth manifest. |
+| 🎯 **No loss, no double counting** | Under chaos and forced batch retries, 190,062 of 190,062 valid readings landed, 0 duplicates, all 1,938 bad packets dead-lettered, checked against the emulator's ground-truth manifest (local run; see the caveats under Design decisions). |
 | ⏱️ **Late data handled** | An event-time watermark flags late readings and files them under the day they happened, not the day they arrived. |
 | 🔎 **96.8% less data scanned** | Date and city partitioning cuts the bytes a dashboard query scans versus flat Parquet (99.9% versus CSV), on 1.34M rows. |
 | ♻️ **Replayable dead letters** | Bad packets are kept raw; after a fix, replay recovers what it can without re-landing anything. |
 | 🗺️ **Live 3D console** | A dashboard with the sensor fleet on a 3D map, packets flowing through the pipeline and chaos controls to break it. |
 | 🏗️ **100% IaC** | Storage, Event Hubs, dedup table, SignalR, Synapse and RBAC in Terraform. |
-| ✅ **Tested + CI** | 47 pytest cases, 91% coverage, flake8 and `terraform validate` on every push. |
+| ✅ **Tested + CI** | 69 pytest cases, 92% coverage, flake8 and `terraform validate` on every push. |
 
 ## 🏛️ Architecture
 
@@ -122,17 +122,17 @@ Each Event Hubs batch goes through `pipeline/processor.py`:
 4. **Write** Parquet partitioned by date and city with a deterministic file name per batch, so a retry overwrites instead of duplicating.
 5. **Commit** dedup keys and the watermark only after the data is written.
 
-Measured locally on the emulator's 1,000-device, 24-hour chaos run (`python -m pipeline.local --retry-rate 0.1`):
+Measured locally on the emulator's 1,000-device, 24-hour chaos run (`python -m pipeline.local --input out/stream.jsonl --manifest out/manifest.json --retry-rate 0.1`, stream and manifest from the emulator command below):
 
 | Check | Result |
 |---|---:|
-| Packets in (incl. 3,793 duplicates) | 195,793 |
-| Valid unique readings landed / expected | **190,077 / 190,077** |
+| Packets in (incl. 3,771 duplicates) | 195,771 |
+| Valid unique readings landed / expected | **190,062 / 190,062** |
 | Duplicate rows in the lake | **0** |
-| Dead-lettered / malformed injected | 1,923 / 1,923 |
+| Dead-lettered / malformed injected | 1,938 / 1,938 |
 | Batches retried | 40 of 392, output identical to a run with no retries |
-| Late readings flagged / out-of-order | 1,996 / 6,124 |
-| Throughput (single process, laptop-class CPU) | ~17,000 packets/s |
+| Late readings flagged / out-of-order | 1,949 / 6,176 |
+| Throughput (single process, laptop-class CPU) | ~18,000 packets/s |
 | Files after compaction | 2,352 → 6 |
 
 **Partitioning benchmark** (`scripts/benchmark_partitioning.py`, 1.34M readings, query: hourly PM2.5 for one city on one day; bytes from Parquet column-chunk metadata, which is what Synapse Serverless bills on):
@@ -145,7 +145,7 @@ Measured locally on the emulator's 1,000-device, 24-hour chaos run (`python -m p
 
 Partitioned scans stay the size of one partition as the lake grows; flat scans grow with it. At this size both Parquet layouts sit under Synapse's 10 MB per-query minimum, so the saving shows up in cost once the lake is larger.
 
-Tools: `pipeline.reconcile` (lake vs manifest), `pipeline.compact`, `pipeline.replay_dlq --map-sensor pm2.5_raw=pm25` (recovered 453 of 1,923 dead letters; the rest are truly corrupt). Synapse views are in [`sql/streaming_views.sql`](sql/streaming_views.sql).
+Tools: `pipeline.reconcile` (lake vs manifest), `pipeline.compact`, `pipeline.replay_dlq --map-sensor pm2.5_raw=pm25` (recovered 463 of 1,938 dead letters; the rest are truly corrupt). Synapse views are in [`sql/streaming_views.sql`](sql/streaming_views.sql).
 
 ## 🗺️ Dashboard
 
@@ -158,7 +158,7 @@ Tools: `pipeline.reconcile` (lake vs manifest), `pipeline.compact`, `pipeline.re
 - **Real data replay**: reads the [OpenAQ](https://openaq.org) public archive (`scripts/fetch_openaq.py`, no API key). Each station can drive many virtual devices (`--replicas`) with small seeded noise, so a few real stations scale to thousands of devices. A synthetic fallback with a diurnal PM2.5 cycle is built in.
 - **Fault injection**: duplicates (retransmits), out-of-order and late packets, four kinds of malformed payload, and devices that go offline and flush their backlog in a burst on reconnect.
 - **Ground-truth manifest**: every injected fault is counted, including `expected_valid_unique`, the exact number of rows a correct pipeline must land. Pipeline correctness is checked against it, not eyeballed.
-- **Load control**: `--rate` caps packets per second; uncapped it generates ~76k packets/s on a 2-core machine.
+- **Load control**: `--rate` caps packets per second; uncapped it generates ~78k packets/s on a 2-core machine.
 - **Sinks**: stdout, JSONL file or Azure Event Hubs (`pip install -r requirements-emulator.txt`).
 
 ```bash
@@ -179,12 +179,12 @@ Sample manifest (1,000 synthetic devices, 24 h, chaos as above):
 | Metric | Value |
 |---|---:|
 | Source readings | 192,000 |
-| Packets sent | 195,793 |
-| Duplicates | 3,793 |
-| Reordered / late | 9,760 / 3,952 |
-| Malformed | 1,923 |
-| Offline episodes / backlog readings | 85 / 1,605 |
-| **Expected valid unique rows** | **190,077** |
+| Packets sent | 195,771 |
+| Duplicates | 3,771 |
+| Reordered / late | 9,774 / 3,943 |
+| Malformed | 1,938 |
+| Offline episodes / backlog readings | 83 / 1,567 |
+| **Expected valid unique rows** | **190,062** |
 
 ## 🧰 Tech stack
 
@@ -229,7 +229,7 @@ The Function reads its storage connection from `AzureWebJobsStorage` and writes 
 
 ## 🧪 Tests
 
-47 pytest cases, **91% line coverage** across the batch pipeline, emulator, streaming processor and Functions. The batch path keeps **96%** (`function_app.py`, `schemas/`, `scripts/split_valid_invalid.py`; the 3 uncovered lines are the script's `__main__` block).
+69 pytest cases, **92% line coverage** across the batch pipeline, emulator, streaming processor and Functions. The batch path keeps **96%** (`function_app.py`, `schemas/`, `scripts/split_valid_invalid.py`; the 3 uncovered lines are the script's `__main__` block).
 
 | Suite | Covers |
 |---|---|
@@ -248,9 +248,9 @@ The Function reads its storage connection from `AzureWebJobsStorage` and writes 
 | **Re-raise on storage errors** | The Functions runtime retries failed blob triggers, so transient outages heal themselves | A persistently broken file retries until the poison-blob limit |
 | **Overwrite outputs** (`overwrite=True`) | Re-processing the same upload is idempotent | Two different uploads with the same file name overwrite each other |
 | **Parquet + Synapse Serverless** | Columnar, queryable in place, billed per TB scanned | Not a real-time store; queries take seconds, not milliseconds |
-| **Dedup key `(device_id, seq)` owned by a batch** | Retries are the normal failure mode of Event Hubs triggers; a batch keeps its own keys, so a retry rewrites rather than drops | A crash between writing files and committing keys, followed by a redelivery with different batch boundaries, could land a row twice; the Synapse view dedups on read as a backstop |
+| **Dedup key `(device_id, seq)` owned by a batch, per-batch context** | Retries are the normal failure mode of Event Hubs triggers; a batch keeps its own keys and the state it started from, so a retry rewrites identical rows rather than dropping or re-flagging them. Watermark and device maxima only move forward (ETag-guarded), so concurrent partitions cannot drag them back | A crash between writing files and committing keys, followed by a redelivery with *different* batch boundaries, could land a row twice; `dbo.readings_dedup_audit` and `pipeline.reconcile` catch it |
 | **Land late data, flag it** | A reading from a sensor that was offline for an hour is still a true reading | Partitions are never truly closed; compaction folds in late files on its next run |
-| **One small file per batch, then compaction** | Small deterministic files make retries safe | Query engines hate small files, so `pipeline.compact` merges each closed partition into one |
+| **One small file per batch, then compaction** | Small deterministic files make retries safe | Query engines hate small files, so `pipeline.compact` merges partitions once they are older than Event Hubs retention (no redelivery possible), writing the merged file before deleting parts. It runs on a local copy of the lake for now |
 | **Terraform with imported resources** | Resources first created by CLI are now version-controlled and reproducible | `apply` stays manual because the institutional tenant blocks service principals |
 
 ## 🔁 CI/CD

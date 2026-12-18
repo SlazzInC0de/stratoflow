@@ -139,7 +139,8 @@ def test_compaction_merges_files_without_losing_rows(tmp_path):
     lake = tmp_path / "lake"
     local_run(str(stream), str(lake), batch_size=50)
     rows_before = len(lake_df(lake))
-    rep = compact(lake)
+    assert compact(lake)["partitions"] == 0  # default cutoff: the only (newest) day is still open
+    rep = compact(lake, before="9999-12-31")
     assert rep["files_after"] == rep["partitions"] < rep["files_before"]
     assert len(lake_df(lake)) == rows_before
     assert reconcile(lake, manifest)["passed"]
@@ -203,30 +204,52 @@ def test_lake_dataframe_types(proc, tmp_path):
 
 def test_table_store_against_fake_table(monkeypatch):
     import azure.data.tables as tables
-    from azure.core.exceptions import ResourceNotFoundError
+    from azure.core.exceptions import ResourceExistsError, ResourceModifiedError, ResourceNotFoundError
     from pipeline.state import TableStore
+
+    class Entity(dict):
+        def __init__(self, d, etag):
+            super().__init__(d)
+            self.metadata = {"etag": etag}
 
     class FakeTable:
         def __init__(self):
-            self.rows, self.tx = {}, []
+            self.rows, self.tx, self.version, self.conflict_once = {}, [], 0, False
+
+        def _key(self, e):
+            return (e["PartitionKey"], e["RowKey"])
 
         def query_entities(self, query, parameters, select):
             pk, lo, hi = parameters["pk"], parameters["lo"], parameters["hi"]
             return [e for (p, r), e in self.rows.items() if p == pk and lo <= r <= hi]
 
+        def create_entity(self, e):
+            if self._key(e) in self.rows:
+                raise ResourceExistsError("exists")
+            self.version += 1
+            self.rows[self._key(e)] = Entity(e, self.version)
+
         def submit_transaction(self, ops):
             assert len(ops) <= 100
+            if any(self._key(e) in self.rows for _, e in ops):
+                raise tables.TableTransactionError(message="conflict")
             self.tx.append(len(ops))
             for _, e in ops:
-                self.rows[(e["PartitionKey"], e["RowKey"])] = e
-
-        def upsert_entity(self, e):
-            self.rows[(e["PartitionKey"], e["RowKey"])] = e
+                self.create_entity(e)
 
         def get_entity(self, pk, rk):
             if (pk, rk) not in self.rows:
                 raise ResourceNotFoundError("nope")
-            return self.rows[(pk, rk)]
+            e = self.rows[(pk, rk)]
+            return Entity(dict(e), e.metadata["etag"])
+
+        def update_entity(self, e, mode, etag, match_condition):
+            if self.conflict_once:  # simulate another worker writing in between
+                self.conflict_once = False
+                raise ResourceModifiedError("etag mismatch")
+            assert self.rows[self._key(e)].metadata["etag"] == etag
+            self.version += 1
+            self.rows[self._key(e)] = Entity(dict(e), self.version)
 
     table = FakeTable()
 
@@ -240,9 +263,138 @@ def test_table_store_against_fake_table(monkeypatch):
 
     monkeypatch.setattr(tables, "TableServiceClient", FakeService)
     store = TableStore("conn")
-    assert store.get_watermark() is None
+
+    # dedup keys: batched inserts, first owner wins on conflict
     store.commit([("d1", s) for s in range(1, 251)] + [("d2", 7)], "b1")
     assert table.tx == [100, 100, 50, 1]
-    assert store.lookup([("d1", 5), ("d1", 300), ("d2", 7), ("d3", 1)]) == {("d1", 5): "b1", ("d2", 7): "b1"}
-    store.set_watermark(T0, None, "b1")
-    assert store.get_watermark() == {"value": T0, "prev": None, "batch": "b1"}
+    store.commit([("d1", 5), ("d1", 900)], "b2")
+    assert store.lookup([("d1", 5), ("d1", 900), ("d1", 300), ("d3", 1)]) == {("d1", 5): "b1", ("d1", 900): "b2"}
+
+    # watermark only moves forward, retrying through an ETag conflict
+    assert store.get_watermark() is None
+    store.advance_watermark(T0)
+    table.conflict_once = True
+    store.advance_watermark(T0 + timedelta(hours=1))
+    store.advance_watermark(T0)  # older value from a slower worker: ignored
+    assert store.get_watermark() == T0 + timedelta(hours=1)
+
+    # device max: forward only; the ~max row never shows up as a dedup key
+    store.advance_device_max({"d1": 10, "d2": 3})
+    store.advance_device_max({"d1": 4})
+    assert store.get_device_max(["d1", "d2", "d9"]) == {"d1": 10, "d2": 3}
+    assert ("d1", 10) not in store.lookup([("d1", 10)]) or store.lookup([("d1", 10)])[("d1", 10)] == "b1"
+
+    # batch context: first writer wins
+    assert store.get_batch_context("x") is None
+    store.save_batch_context("x", {"watermark": None, "max_seq": {}, "received_at": "2026-01-01T00:00:00+00:00"})
+    store.save_batch_context("x", {"watermark": "changed", "max_seq": {}, "received_at": ""})
+    assert store.get_batch_context("x")["watermark"] is None
+
+
+def test_retry_after_other_batches_flags_the_same_rows(tmp_path):
+    """A redelivered batch must land byte-identical flags even if other batches ran in between."""
+    store = MemoryStore()
+    proc = StreamProcessor(store, LocalWriter(tmp_path), allowed_lateness=timedelta(minutes=10))
+    proc.process_batch([reading(1, minutes=60).to_json()])
+    a = [reading(1, device="d2", minutes=40).to_json(), reading(3, device="d1", minutes=30).to_json()]
+    first = proc.process_batch(a)
+    proc.process_batch([reading(9, device="d2", minutes=500).to_json()])   # moves state far ahead
+    proc.process_batch([])                                                  # an empty batch too
+    again = proc.process_batch(a)
+    assert (first.late, first.out_of_order, first.landed) == (again.late, again.out_of_order, again.landed)
+    assert len(lake_df(tmp_path)) == 4
+
+
+def test_watermark_never_moves_back():
+    s = MemoryStore()
+    s.advance_watermark(T0 + timedelta(hours=2))
+    s.advance_watermark(T0)
+    assert s.get_watermark() == T0 + timedelta(hours=2)
+    s.advance_device_max({"a": 5})
+    s.advance_device_max({"a": 2})
+    assert s.get_device_max(["a"]) == {"a": 5}
+
+
+@pytest.mark.parametrize("patch,reason", [
+    ({"sensor_type": ["pm25"]}, "unknown_sensor_type"),
+    ({"sensor_type": {"x": 1}}, "unknown_sensor_type"),
+    ({"value": 10**400}, "non_numeric_value"),
+    ({"seq": True}, "bad_seq"),
+    ({"lat": 999}, "bad_location"),
+    ({"lon": 10**400}, "bad_location"),
+    ({"lat": "north"}, "bad_location"),
+    ({"device_id": "a/b"}, "bad_device_id"),
+    ({"device_id": 42}, "bad_device_id"),
+    ({"event_time": "2400-01-01T00:00:00+00:00"}, "bad_event_time"),
+])
+def test_hostile_packets_are_dead_lettered_not_raised(patch, reason):
+    raw = json.dumps({**reading().to_payload(), **patch})
+    assert validate(raw) == (None, reason)
+
+
+def test_hostile_packets_do_not_fail_the_batch(proc):
+    bad = [json.dumps({**reading(i).to_payload(), "sensor_type": ["x"]}) for i in range(1, 4)]
+    res = proc.process_batch(bad + [reading(9).to_json()])
+    assert (res.landed, res.dead_lettered) == (1, 3)
+
+
+def test_batch_id_is_boundary_safe():
+    assert batch_id_for(["a\nb"]) != batch_id_for(["a", "b"])
+    assert len(batch_id_for(["x"])) == 32
+
+
+def test_local_runner_guards(tmp_path):
+    stream = tmp_path / "s.jsonl"
+    stream.write_text(reading().to_json() + "\n")
+    with pytest.raises(ValueError):
+        local_run(str(stream), str(tmp_path / "lake"), batch_size=0)
+    with pytest.raises(ValueError):
+        local_run(str(stream), str(tmp_path))  # output folder would contain (and delete) the input
+    assert stream.exists()
+
+
+def test_compaction_crash_leaves_duplicates_not_gaps(tmp_path, monkeypatch):
+    import pipeline.compact as cp
+    proc = StreamProcessor(MemoryStore(), LocalWriter(tmp_path))
+    proc.process_batch([reading(1).to_json()])
+    proc.process_batch([reading(2).to_json()])
+    real_unlink = cp.Path.unlink
+    calls = {"n": 0}
+
+    def flaky_unlink(self, *a, **k):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise OSError("power cut")
+        return real_unlink(self, *a, **k)
+
+    monkeypatch.setattr(cp.Path, "unlink", flaky_unlink)
+    with pytest.raises(OSError):
+        compact(tmp_path, before="9999-12-31")
+    df = lake_df(tmp_path)
+    assert set(df["seq"]) == {1, 2}  # nothing lost
+    monkeypatch.setattr(cp.Path, "unlink", real_unlink)
+    compact(tmp_path, before="9999-12-31")
+    assert len(lake_df(tmp_path)) == 2 and lake_df(tmp_path)["event_id"].is_unique
+
+
+def test_dlq_replay_keeps_files_when_processing_fails(tmp_path, monkeypatch):
+    import pipeline.replay_dlq as rd
+    proc = StreamProcessor(MemoryStore(), LocalWriter(tmp_path))
+    proc.process_batch(["{broken"])
+
+    def boom(*a, **k):
+        raise RuntimeError("storage down")
+
+    monkeypatch.setattr(rd.StreamProcessor, "process_batch", boom)
+    with pytest.raises(RuntimeError):
+        replay(tmp_path)
+    assert list((tmp_path / "dlq").rglob("*.jsonl")) and not (tmp_path / "dlq_archive").exists()
+
+
+def test_dlq_replay_flags_old_rows_late(tmp_path):
+    proc = StreamProcessor(MemoryStore(), LocalWriter(tmp_path))
+    fixable = json.dumps({**reading(1, device="d7", minutes=0).to_payload(), "sensor_type": "pm2.5_raw"})
+    proc.process_batch([reading(5, minutes=600).to_json(), fixable])
+    replay(tmp_path, {"pm2.5_raw": "pm25"})
+    df = lake_df(tmp_path)
+    assert df.loc[df["device_id"] == "d7", "is_late"].item()

@@ -4,7 +4,7 @@ import { HubConnectionBuilder, LogLevel } from '@microsoft/signalr'
 // (see stratoflow_stream in function_app.py). SignalR's serverless negotiate
 // call goes to {functionUrl}/api/negotiate.
 export async function connectLive(functionUrl, onBatch, onStatus) {
-  const base = functionUrl.replace(/\/+$/, '')
+  const base = functionUrl.trim().replace(/\/+$/, '')
   const connection = new HubConnectionBuilder()
     .withUrl(`${base}/api`)
     .withAutomaticReconnect()

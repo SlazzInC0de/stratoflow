@@ -34,8 +34,13 @@ variable "signalr_name" {
   default = "stratoflow-live"
 }
 
+variable "signalr_sku" {
+  description = "Free_F1 (about 20k messages a day) or Standard_S1"
+  default     = "Free_F1"
+}
+
 variable "dashboard_origins" {
-  description = "Origins allowed to open a live SignalR connection"
+  description = "Origins allowed to open a live SignalR connection. Add the deployed dashboard URL, e.g. -var 'dashboard_origins=[\"https://<app>.azurestaticapps.net\"]'"
   type        = list(string)
   default     = ["http://localhost:5173"]
 }

@@ -76,17 +76,24 @@ export class DevicePanel {
     this.led = led
     this.scene.add(group)
 
+    this.ro = new ResizeObserver(() => this.fit())
+    this.ro.observe(this.canvasHost)
     root.querySelector('.device-close').addEventListener('click', () => this.close())
     addEventListener('keydown', (e) => { if (e.key === 'Escape') this.close() })
+  }
+
+  fit() {
+    const { clientWidth: w, clientHeight: h } = this.canvasHost
+    if (!w || !h) return
+    this.renderer.setSize(w, h, false)
+    this.camera.aspect = w / h
+    this.camera.updateProjectionMatrix()
   }
 
   open(index) {
     this.index = index
     this.root.hidden = false
-    const { clientWidth: w, clientHeight: h } = this.canvasHost
-    this.renderer.setSize(w, h, false)
-    this.camera.aspect = w / h
-    this.camera.updateProjectionMatrix()
+    this.fit()
     this.root.querySelector('.device-close').focus({ preventScroll: true })
   }
 
@@ -131,11 +138,17 @@ export class DevicePanel {
     ctx.clearRect(0, 0, w, h)
     if (values.length < 2) return
     const max = Math.max(60, ...values) * 1.1
-    // AQI bands behind the line
-    for (const [limit, col] of [[30, '#2e9e48'], [60, '#8cc63e'], [90, '#f2cf1d'], [120, '#f08a1c'], [250, '#e02b20']]) {
-      const y = h - (Math.min(limit, max) / max) * h
-      ctx.fillStyle = col + '1f'
-      ctx.fillRect(0, y, w, h - y)
+    // AQI bands behind the line, each only between its own limits
+    let floor = 0
+    for (const [limit, col] of [[30, '#2e9e48'], [60, '#8cc63e'], [90, '#f2cf1d'], [120, '#f08a1c'],
+      [250, '#e02b20'], [Infinity, '#9b1b1f']]) {
+      if (floor >= max) break
+      const top = Math.min(limit, max)
+      const yTop = h - (top / max) * h
+      const yBottom = h - (floor / max) * h
+      ctx.fillStyle = col + '24'
+      ctx.fillRect(0, yTop, w, yBottom - yTop)
+      floor = limit
     }
     ctx.beginPath()
     values.forEach((v, i) => {

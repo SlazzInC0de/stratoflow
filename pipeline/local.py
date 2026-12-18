@@ -29,7 +29,17 @@ from pipeline.writers import LocalWriter
 
 def run(input_path: str, out: str, batch_size: int = 500, retry_rate: float = 0.0,
         lateness_min: float = 10, seed: int = 0, clean: bool = True) -> dict:
-    out_dir = Path(out)
+    if batch_size < 1:
+        raise ValueError("batch_size must be >= 1")
+    if not 0.0 <= retry_rate <= 1.0:
+        raise ValueError("retry_rate must be between 0 and 1")
+    out_dir = Path(out).resolve()
+    src = Path(input_path).resolve()
+    if out_dir == src or out_dir in src.parents:
+        raise ValueError(f"--out ({out_dir}) must not contain the input file")
+    if out_dir in (Path.cwd().resolve(), Path.home().resolve()) or out_dir == Path(out_dir.anchor):
+        raise ValueError(f"refusing to use {out_dir} as the output folder")
+    packets = src.read_text(encoding="utf-8").splitlines()  # read before any cleanup
     if clean and out_dir.exists():
         shutil.rmtree(out_dir)
     processor = StreamProcessor(MemoryStore(), LocalWriter(out_dir),
@@ -39,7 +49,6 @@ def run(input_path: str, out: str, batch_size: int = 500, retry_rate: float = 0.
               "dead_lettered": 0, "late": 0, "out_of_order": 0}
     reasons: dict[str, int] = {}
 
-    packets = Path(input_path).read_text(encoding="utf-8").splitlines()
     start = time.perf_counter()
     for i in range(0, len(packets), batch_size):
         batch = packets[i:i + batch_size]

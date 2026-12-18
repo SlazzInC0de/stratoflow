@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import sys
+from pathlib import Path
 from typing import Protocol
 
 
@@ -22,6 +23,7 @@ class StdoutSink:
 
 class JsonlSink:
     def __init__(self, path: str) -> None:
+        Path(path).parent.mkdir(parents=True, exist_ok=True)
         self._fh = open(path, "w", encoding="utf-8")
 
     def send(self, packet: str) -> None:
@@ -54,19 +56,23 @@ class EventHubSink:
             self._flush()
 
     def _flush(self) -> None:
+        """Send pending packets; whatever was sent is dropped from pending at once,
+        so a failure part-way never causes the same packets to be sent twice."""
         from azure.eventhub import EventData
 
-        batch = self._client.create_batch()
-        for packet in self._pending:
-            try:
-                batch.add(EventData(packet))
-            except ValueError:  # batch full: send it and start a new one
-                self._client.send_batch(batch)
-                batch = self._client.create_batch()
-                batch.add(EventData(packet))
-        if len(batch) > 0:
+        while self._pending:
+            batch = self._client.create_batch()
+            count = 0
+            for packet in self._pending:
+                try:
+                    batch.add(EventData(packet))
+                except ValueError:  # batch full
+                    break
+                count += 1
+            if count == 0:
+                raise ValueError("a single packet is larger than the Event Hubs batch limit")
             self._client.send_batch(batch)
-        self._pending.clear()
+            del self._pending[:count]
 
     def close(self) -> None:
         if self._pending:

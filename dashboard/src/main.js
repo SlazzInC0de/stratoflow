@@ -10,12 +10,43 @@ const fmt = new Intl.NumberFormat('en-IN')
 
 const sim = new Simulation()
 const device = new DevicePanel($('#device'), sim)
-const map = new SensorMap($('#map3d'), $('#labels'), sim, { onPick: (i) => device.open(i) })
-device.onClose = () => { map.selected = null }
+const picker = $('#sensor-pick')
+const map = new SensorMap($('#map3d'), $('#labels'), sim, {
+  onPick: (i) => { device.open(i); picker.value = String(i) },
+})
+device.onClose = () => { map.selected = null; picker.value = '' }
+
+// Keyboard and screen-reader route to every sensor, grouped by city.
+function fillPicker() {
+  const byCity = new Map()
+  for (const d of sim.devices) {
+    if (!byCity.has(d.city)) byCity.set(d.city, [])
+    byCity.get(d.city).push(d)
+  }
+  picker.replaceChildren(new Option('Choose a sensor', ''))
+  for (const [city, list] of byCity) {
+    const group = document.createElement('optgroup')
+    group.label = city
+    for (const d of list) group.append(new Option(d.id, String(d.index)))
+    picker.append(group)
+  }
+}
+fillPicker()
+picker.addEventListener('change', () => {
+  if (picker.value === '') device.close()
+  else map.select(Number(picker.value))
+})
 const flow = new FlowView($('#flow'), $('.stages'))
 
 let mode = 'demo'
-const live = { received: 0, landed: 0, duplicates: 0, dlq: 0, late: 0, batches: 0, last: 0, eps: 0 }
+let connection = null
+const live = { received: 0, landed: 0, duplicates: 0, dlq: 0, late: 0, batches: 0, eps: 0, window: [] }
+
+async function disconnect() {
+  const c = connection
+  connection = null
+  if (c) await c.stop().catch(() => {})
+}
 
 const feedEl = $('#feed')
 function incident(text, kind = '') {
@@ -31,7 +62,12 @@ function incident(text, kind = '') {
 
 sim.on((e) => {
   if (e.type === 'packet' && mode === 'demo') flow.spawn(e.kind, sim.stats.eps)
-  if (e.type === 'reset') { device.close(); map.buildPillars(); incident(`Fleet resized to ${fmt.format(sim.devices.length)} sensors.`) }
+  if (e.type === 'reset') {
+    device.close()
+    map.buildPillars()
+    fillPicker()
+    incident(`Fleet resized to ${fmt.format(sim.devices.length)} sensors.`)
+  }
   if (e.type === 'offline') incident(`${sim.devices[e.device].id} in ${sim.devices[e.device].city} lost its link and is buffering.`, 'offline')
   if (e.type === 'online' && e.flushed) {
     incident(`${sim.devices[e.device].id} reconnected and sent ${e.flushed} buffered readings at once.`, 'online')
@@ -86,29 +122,40 @@ for (const btn of document.querySelectorAll('[data-mode]')) {
     $('#live-form').hidden = mode !== 'live'
     $('.knobs').inert = mode === 'live'
     burstBtn.hidden = mode === 'live'
+    if (mode === 'demo' && connection) {
+      disconnect()
+      $('#live-status').textContent = 'Disconnected. Switch back to Live Azure to connect again.'
+    }
   })
 }
 
 $('#live-form').addEventListener('submit', async (e) => {
   e.preventDefault()
   const status = (msg) => { $('#live-status').textContent = msg }
+  await disconnect() // one connection at a time, or every batch would be counted twice
+  Object.assign(live, { received: 0, landed: 0, duplicates: 0, dlq: 0, late: 0, batches: 0, eps: 0, window: [] })
   status('Connecting.')
   try {
     const { connectLive } = await import('./live.js')
-    await connectLive($('#live-url').value, (stats) => {
+    connection = await connectLive($('#live-url').value, (stats) => {
+      if (mode !== 'live') return
       for (const k of ['received', 'landed', 'duplicates', 'late']) live[k] += stats[k] || 0
       live.dlq += stats.dead_lettered || 0
       live.batches += 1
-      const now = performance.now()
-      if (live.last) live.eps = Math.round((stats.received || 0) / ((now - live.last) / 1000))
-      live.last = now
+      live.window.push([performance.now(), stats.received || 0])
       const kinds = [['ok', stats.landed - (stats.late || 0)], ['late', stats.late], ['dup', stats.duplicates], ['bad', stats.dead_lettered]]
       for (const [kind, n] of kinds) for (let i = 0; i < Math.min(n || 0, 40); i++) setTimeout(() => flow.spawn(kind, 0), i * 25)
     }, status)
   } catch (err) {
-    status(`Could not connect: ${err.message}. Check the URL and that the app's CORS allows this page.`)
+    status(`Could not connect: ${err.message}. Check the URL and that the Function app's CORS allows this page.`)
   }
 })
+
+// packets per second over the last 10 s of live batches
+function liveRate(now) {
+  live.window = live.window.filter(([t]) => t > now - 10_000)
+  return Math.round(live.window.reduce((sum, [, n]) => sum + n, 0) / 10)
+}
 
 // --- render loop -------------------------------------------------------------
 const set = (id, v) => { const el = $(id); const s = fmt.format(v); if (el.textContent !== s) el.textContent = s }
@@ -127,7 +174,7 @@ function frame(now) {
   if (uiTimer > 0.15) {
     uiTimer = 0
     const s = mode === 'live'
-      ? { sent: live.received, eps: live.eps, duplicates: live.duplicates, landed: live.landed, late: live.late, dlq: live.dlq }
+      ? { sent: live.received, eps: liveRate(now), duplicates: live.duplicates, landed: live.landed, late: live.late, dlq: live.dlq }
       : { sent: sim.truth.sent, eps: sim.stats.eps, duplicates: sim.stats.duplicates, landed: sim.stats.landed, late: sim.stats.late, dlq: sim.stats.dlq }
     set('#s-sent', s.sent); set('#s-eps', s.eps); set('#s-dups', s.duplicates)
     set('#s-landed', s.landed); set('#s-late', s.late); set('#s-dlq', s.dlq)
@@ -141,7 +188,7 @@ function frame(now) {
         ? `Balanced. Every valid reading is landed once or still on its way. Sim time ${sim.simTimeLabel()}.`
         : 'Mismatch between sent and landed readings.'
     if (verdict.textContent !== text) verdict.textContent = text
-    verdict.dataset.ok = String(mode === 'live' || l.balanced)
+    verdict.dataset.ok = mode === 'live' ? 'neutral' : String(l.balanced)
     document.body.classList.toggle('bursting', sim.bursting(now))
   }
   requestAnimationFrame(frame)

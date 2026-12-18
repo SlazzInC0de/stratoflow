@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 from typing import Protocol
 
@@ -15,9 +16,12 @@ class LocalWriter:
         self.root = Path(root)
 
     def write(self, path: str, data: bytes) -> None:
+        """Write to a temp file and rename, so a crash never leaves a half-written file."""
         target = self.root / path
         target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_bytes(data)
+        tmp = target.with_name(f".{target.name}.tmp")
+        tmp.write_bytes(data)
+        os.replace(tmp, target)
 
 
 class BlobWriter:
