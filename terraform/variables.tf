@@ -44,3 +44,8 @@ variable "dashboard_origins" {
   type        = list(string)
   default     = ["http://localhost:5173"]
 }
+
+variable "function_app_name" {
+  description = "Globally unique name; becomes <name>.azurewebsites.net"
+  default     = "stratoflow-fn"
+}

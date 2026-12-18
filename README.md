@@ -219,13 +219,31 @@ pytest -v --cov=function_app --cov=schemas --cov=scripts.split_valid_invalid
 **Deploy the infrastructure**
 
 ```bash
+az provider register --namespace Microsoft.EventHub
+az provider register --namespace Microsoft.SignalRService
 cd terraform
 terraform init
-terraform plan
-terraform apply
+terraform plan -out tfplan
+terraform apply tfplan
+cd ..
+func azure functionapp publish "$(terraform -chdir=terraform output -raw function_app_name)"
 ```
 
-The Function reads its storage connection from `AzureWebJobsStorage` and writes to the `processed-output` container (override with `OUTPUT_CONTAINER`).
+Terraform creates the Function App (Linux, Consumption plan, Python 3.11) with every setting wired in: Event Hubs connection, SignalR, the lake container, the dedup table and CORS for the dashboard origins. Nothing is configured by hand.
+
+**Live load test**
+
+```bash
+export EVENTHUB_CONNECTION_STRING="$(terraform -chdir=terraform output -raw emulator_connection_string)"
+export EVENTHUB_NAME=readings
+python -m emulator --source replay --data "data/openaq/*.csv" --replicas 10 \
+    --chaos dup=0.02,late=0.02,malformed=0.01 --rate 200 --max-readings 20000 \
+    --sink eventhub --manifest out/manifest-azure.json
+az storage blob download-batch -d out/azure-lake -s lake --account-name stratoflowdata --auth-mode login
+python -m pipeline.reconcile --lake out/azure-lake --manifest out/manifest-azure.json
+```
+
+Event Hubs bills by the hour even when idle: `terraform destroy -target azurerm_eventhub_namespace.main` after a test run, and `terraform apply` to bring it back.
 
 ## 🧪 Tests
 
