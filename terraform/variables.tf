@@ -21,3 +21,21 @@ variable "sql_admin_login" {
 variable "sql_admin_password" {
   sensitive = true
 }
+variable "eventhub_namespace_name" {
+  default = "stratoflow-ehns"
+}
+
+variable "eventhub_partitions" {
+  description = "Basic tier allows up to 32; 4 is plenty for the emulator's load tests"
+  default     = 4
+}
+
+variable "signalr_name" {
+  default = "stratoflow-live"
+}
+
+variable "dashboard_origins" {
+  description = "Origins allowed to open a live SignalR connection"
+  type        = list(string)
+  default     = ["http://localhost:5173"]
+}
