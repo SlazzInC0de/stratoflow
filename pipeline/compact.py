@@ -49,7 +49,7 @@ def compact_partition(folder: Path) -> tuple[int, int, int] | None:
     os.replace(tmp, target)          # 1. the merged file is complete and visible
     for p in parts:                  # 2. only now remove what it replaces
         if p != target:
-            p.unlink()
+            p.unlink(missing_ok=True)
     return len(parts), before, len(df)
 
 

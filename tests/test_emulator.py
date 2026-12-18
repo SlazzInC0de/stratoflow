@@ -149,7 +149,7 @@ def test_eventhub_sink_batches_with_sdk_mocked(monkeypatch):
     import sys
     import types
 
-    sent = []
+    sent, routes = [], []
 
     class FakeBatch(list):
         def add(self, event):
@@ -163,10 +163,16 @@ def test_eventhub_sink_batches_with_sdk_mocked(monkeypatch):
             assert (conn, eventhub_name) == ("Endpoint=sb://x/", "readings")
             return cls()
 
-        def create_batch(self):
-            return FakeBatch()
+        def create_batch(self, partition_id=None):
+            batch = FakeBatch()
+            batch.pid = partition_id
+            return batch
+
+        def get_partition_ids(self):
+            return ["0", "1"]
 
         def send_batch(self, batch):
+            routes.append((getattr(batch, "pid", None), list(batch)))
             sent.append(list(batch))
 
         def close(self):
@@ -181,10 +187,26 @@ def test_eventhub_sink_batches_with_sdk_mocked(monkeypatch):
     from emulator.sinks import make_sink
     sink = make_sink("eventhub")
     for i in range(7):
-        sink.send(f"p{i}")
+        sink.send(f"p{i}")  # not JSON: no device, any partition
     sink.close()
     assert sent[-1] == "closed"
     assert [p for batch in sent[:-1] for p in batch] == [f"p{i}" for i in range(7)]
+
+    # real packets: every packet of one device lands in the same partition
+    sent.clear()
+    sink = make_sink("eventhub")
+    pkts = [r.to_json() for r in readings(4, 1)]
+    for p in pkts:
+        sink.send(p)
+        sink.send(p)  # retransmit
+    sink.close()
+    sent_packets = [p for batch in sent[:-1] for p in batch]
+    assert sorted(sent_packets) == sorted(pkts * 2)
+    partitions_by_device = {}
+    for pid, batch in routes[-len(sent) + 1:]:
+        for p in batch:
+            partitions_by_device.setdefault(json.loads(p)["device_id"], set()).add(pid)
+    assert all(len(v) == 1 and None not in v for v in partitions_by_device.values())
     with pytest.raises(ValueError):
         make_sink("kafka")
 
@@ -214,8 +236,11 @@ def test_eventhub_sink_never_resends_after_partial_failure(monkeypatch):
         def from_connection_string(cls, conn, eventhub_name):
             return cls()
 
-        def create_batch(self):
+        def create_batch(self, partition_id=None):
             return FakeBatch()
+
+        def get_partition_ids(self):
+            return []
 
         def send_batch(self, batch):
             fail["on"] -= 1

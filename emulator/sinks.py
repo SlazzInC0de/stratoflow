@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 import os
 import sys
 from pathlib import Path
@@ -49,6 +51,7 @@ class EventHubSink:
         self._client = EventHubProducerClient.from_connection_string(conn, eventhub_name=name)
         self._max_batch = max_batch
         self._pending: list[str] = []
+        self._partitions: list[str] | None = None
 
     def send(self, packet: str) -> None:
         self._pending.append(packet)
@@ -56,23 +59,51 @@ class EventHubSink:
             self._flush()
 
     def _flush(self) -> None:
-        """Send pending packets; whatever was sent is dropped from pending at once,
-        so a failure part-way never causes the same packets to be sent twice."""
+        """Send pending packets. Acknowledged batches leave `_pending` at once and are
+        never resent; a batch whose send raised is retried whole, so delivery is
+        at-least-once (the pipeline deduplicates). Packets are routed to a
+        partition by device, so all of a device's packets, retransmits included,
+        are handled in order by one consumer."""
         from azure.eventhub import EventData
 
-        while self._pending:
-            batch = self._client.create_batch()
-            count = 0
-            for packet in self._pending:
-                try:
-                    batch.add(EventData(packet))
-                except ValueError:  # batch full
-                    break
-                count += 1
-            if count == 0:
-                raise ValueError("a single packet is larger than the Event Hubs batch limit")
-            self._client.send_batch(batch)
-            del self._pending[:count]
+        by_partition: dict = {}
+        for packet in self._pending:
+            by_partition.setdefault(self._partition_for(packet), []).append(packet)
+        for pid, packets in by_partition.items():
+            while packets:
+                batch = self._client.create_batch(partition_id=pid) if pid is not None else self._client.create_batch()
+                count = 0
+                for packet in packets:
+                    try:
+                        batch.add(EventData(packet))
+                    except ValueError:  # batch full
+                        break
+                    count += 1
+                if count == 0:
+                    raise ValueError("a single packet is larger than the Event Hubs batch limit")
+                self._client.send_batch(batch)
+                sent = packets[:count]
+                del packets[:count]
+                for p in sent:  # acknowledged: never resend
+                    self._pending.remove(p)
+
+    def _partition_for(self, packet: str):
+        """Stable device -> partition mapping; malformed packets go anywhere."""
+        if self._partitions is None:
+            try:
+                self._partitions = list(self._client.get_partition_ids())
+            except Exception:  # noqa: BLE001 - fall back to service-side round robin
+                self._partitions = []
+        if not self._partitions:
+            return None
+        try:
+            device = json.loads(packet).get("device_id")
+        except (ValueError, AttributeError):
+            return None
+        if not isinstance(device, str):
+            return None
+        h = int.from_bytes(hashlib.sha256(device.encode()).digest()[:4], "big")
+        return self._partitions[h % len(self._partitions)]
 
     def close(self) -> None:
         if self._pending:

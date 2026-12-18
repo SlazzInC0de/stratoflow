@@ -34,7 +34,7 @@
 | ♻️ **Replayable dead letters** | Bad packets are kept raw; after a fix, replay recovers what it can without re-landing anything. |
 | 🗺️ **Live 3D console** | A dashboard with the sensor fleet on a 3D map, packets flowing through the pipeline and chaos controls to break it. |
 | 🏗️ **100% IaC** | Storage, Event Hubs, dedup table, SignalR, Synapse and RBAC in Terraform. |
-| ✅ **Tested + CI** | 69 pytest cases, 92% coverage, flake8 and `terraform validate` on every push. |
+| ✅ **Tested + CI** | 72 pytest cases, 92% coverage, flake8 and `terraform validate` on every push. |
 
 ## 🏛️ Architecture
 
@@ -229,7 +229,7 @@ The Function reads its storage connection from `AzureWebJobsStorage` and writes 
 
 ## 🧪 Tests
 
-69 pytest cases, **92% line coverage** across the batch pipeline, emulator, streaming processor and Functions. The batch path keeps **96%** (`function_app.py`, `schemas/`, `scripts/split_valid_invalid.py`; the 3 uncovered lines are the script's `__main__` block).
+72 pytest cases, **92% line coverage** across the batch pipeline, emulator, streaming processor and Functions. The batch path keeps **96%** (`function_app.py`, `schemas/`, `scripts/split_valid_invalid.py`; the 3 uncovered lines are the script's `__main__` block).
 
 | Suite | Covers |
 |---|---|

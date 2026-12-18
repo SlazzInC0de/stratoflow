@@ -19,6 +19,7 @@ export class FlowView {
 
   layout() {
     const dpr = Math.min(devicePixelRatio, 2)
+    this.dpr = dpr
     const box = this.stagesEl.getBoundingClientRect()
     this.canvas.width = box.width * dpr
     this.canvas.height = box.height * dpr
@@ -51,7 +52,8 @@ export class FlowView {
   draw(dt) {
     const { ctx } = this
     // clear the whole backing store in device pixels, whatever the current transform
-    const dpr = Math.min(devicePixelRatio, 2)
+    if (Math.min(devicePixelRatio, 2) !== this.dpr) this.layout() // zoom changed: resize the store
+    const dpr = this.dpr
     ctx.setTransform(1, 0, 0, 1, 0, 0)
     ctx.clearRect(0, 0, this.canvas.width, this.canvas.height)
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0)

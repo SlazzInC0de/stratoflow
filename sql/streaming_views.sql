@@ -5,8 +5,13 @@
 --    filepath(1) = date, filepath(2) = city. Filtering on these prunes whole
 --    folders before any bytes are read, which is what Synapse bills on.
 --    No window functions here: anything computed across the whole lake would
---    force a full scan before the caller's filters apply. The pipeline already
---    lands each reading once (see pipeline/processor.py).
+--    force a full scan before the caller's filters apply. The pipeline lands
+--    each reading once in normal operation and under retries; the one known
+--    exception (a crash between writing and committing, then a redelivery with
+--    different batch boundaries) can leave a rare duplicate, so aggregates here
+--    may very slightly overcount after such an incident. Use
+--    dbo.readings_dedup_audit for exact counts, and pipeline.reconcile /
+--    pipeline.compact to detect and remove such duplicates.
 CREATE OR ALTER VIEW dbo.readings AS
 SELECT
     r.*,

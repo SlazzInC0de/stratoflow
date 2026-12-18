@@ -86,9 +86,6 @@ def prepare_out(out: Path) -> None:
     (out / MARKER).touch()
 
 
-duckdb.execute("SET TimeZone = 'UTC'")
-
-
 def timed(sql: str, params: list, repeat: int = 3) -> tuple[pd.DataFrame, float]:
     best, result = float("inf"), None
     for _ in range(repeat):
@@ -101,9 +98,13 @@ def timed(sql: str, params: list, repeat: int = 3) -> tuple[pd.DataFrame, float]
 def run(devices: int, days: int, out: Path, city: str = "Delhi",
         data: list[str] | None = None, replicas: int = 1) -> dict:
     prepare_out(out)
+    duckdb.execute("SET TimeZone = 'UTC'")
     df = build_frame(devices, days, data, replicas)
     dates = sorted(df["date"].unique())
     slug = city_slug(city)
+    names = sorted(df.loc[df["city_slug"] == slug, "city"].unique())
+    if len(names) > 1:
+        raise SystemExit(f"city names {names} share the partition slug {slug!r}; the comparison would be unfair")
     city_days = sorted(df.loc[(df["city_slug"] == slug) & (df["sensor_type"] == "pm25"), "date"].unique())
     if not city_days:
         raise SystemExit(f"no PM2.5 rows for city {city!r}; cities in the data: {sorted(df['city'].unique())}")

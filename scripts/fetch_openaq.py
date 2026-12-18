@@ -37,9 +37,15 @@ def day_url(location_id: int, day: date) -> str:
             f"location-{location_id}-{day:%Y%m%d}.csv.gz")
 
 
+class FetchFailed(Exception):
+    """A day that could not be fetched (as opposed to a day with no data)."""
+
+
 def fetch_day(location_id: int, day: date, attempts: int = 3) -> pd.DataFrame | None:
     """One day's CSV, or None if the archive has no file for it. Transient
-    failures are retried; a day that keeps failing is skipped with a warning."""
+    failures are retried; a day that keeps failing raises FetchFailed."""
+    if attempts < 1:
+        raise ValueError("attempts must be >= 1")
     url = day_url(location_id, day)
     if not url.startswith("https://"):
         raise ValueError(f"refusing non-https URL: {url}")
@@ -55,8 +61,7 @@ def fetch_day(location_id: int, day: date, attempts: int = 3) -> pd.DataFrame | 
             error = err
         if attempt < attempts:
             time.sleep(2 ** attempt)
-    print(f"[warn] station {location_id} {day}: skipped after {attempts} tries ({error})", file=sys.stderr)
-    return None
+    raise FetchFailed(f"station {location_id} {day}: failed after {attempts} tries ({error})")
 
 
 def parse_station(spec: str) -> tuple[int, str]:
@@ -80,13 +85,21 @@ def main(argv: list[str] | None = None) -> int:
     out.mkdir(parents=True, exist_ok=True)
     for sid, city in stations:
         path = out / f"station_{sid}.csv"
-        frames = []
+        frames, failed = [], 0
         for i in range(args.days):
-            df = fetch_day(sid, args.start + timedelta(days=i))
+            try:
+                df = fetch_day(sid, args.start + timedelta(days=i))
+            except FetchFailed as err:
+                failed += 1
+                print(f"[warn] {err}; day skipped", file=sys.stderr)
+                continue
             if df is not None:
                 frames.append(df)
         if not frames:
-            path.unlink(missing_ok=True)  # don't leave an older run's file to be replayed
+            if failed:  # network trouble, not an empty range: keep whatever is on disk
+                print(f"[skip] station {sid}: {failed} day(s) failed, existing file left untouched", file=sys.stderr)
+                continue
+            path.unlink(missing_ok=True)  # confirmed empty: don't leave an older run's file to be replayed
             print(f"[skip] station {sid}: no data in range", file=sys.stderr)
             continue
         data = pd.concat(frames, ignore_index=True)

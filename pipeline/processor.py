@@ -66,10 +66,12 @@ class BatchResult:
 
 class StreamProcessor:
     def __init__(self, store: StateStore, writer: Writer,
-                 allowed_lateness: timedelta = timedelta(minutes=10)) -> None:
+                 allowed_lateness: timedelta = timedelta(minutes=10),
+                 max_future: timedelta = timedelta(hours=1)) -> None:
         self.store = store
         self.writer = writer
         self.allowed_lateness = allowed_lateness
+        self.max_future = max_future
 
     def process_batch(self, packets: list[str], batch_id: str | None = None,
                       received_at: datetime | None = None) -> BatchResult:
@@ -93,9 +95,13 @@ class StreamProcessor:
             ctx = self.store.get_batch_context(batch_id) or ctx  # another worker may have won the race
         received_at = datetime.fromisoformat(ctx["received_at"])
 
-        # 1. validate
+        # 1. validate; also refuse readings from the future, which would pin the
+        #    forward-only watermark ahead and make every later reading "late"
+        future_limit = received_at + self.max_future
         records, dead = [], []
         for raw, (rec, reason) in zip(packets, parsed):
+            if rec is not None and rec["event_time"] > future_limit:
+                rec, reason = None, "future_event_time"
             if rec is None:
                 reasons[reason] += 1
                 dead.append({"received_at": received_at.isoformat(), "reason": reason, "raw": raw})

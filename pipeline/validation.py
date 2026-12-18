@@ -50,7 +50,7 @@ def validate(raw: str) -> tuple[dict | None, str | None]:
     """Return (clean_record, None) or (None, reason_code)."""
     try:
         body = json.loads(raw)
-    except (json.JSONDecodeError, TypeError, RecursionError):
+    except (ValueError, TypeError, RecursionError):  # ValueError covers JSONDecodeError and huge ints
         return None, "invalid_json"
     if not isinstance(body, dict):
         return None, "invalid_json"

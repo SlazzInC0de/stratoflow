@@ -282,7 +282,8 @@ def test_table_store_against_fake_table(monkeypatch):
     store.advance_device_max({"d1": 10, "d2": 3})
     store.advance_device_max({"d1": 4})
     assert store.get_device_max(["d1", "d2", "d9"]) == {"d1": 10, "d2": 3}
-    assert ("d1", 10) not in store.lookup([("d1", 10)]) or store.lookup([("d1", 10)])[("d1", 10)] == "b1"
+    assert store.lookup([("d1", 10)]) == {("d1", 10): "b1"}  # the "~max" row is not a seq row
+    assert all(rk.isdigit() or rk == "~max" for (pk, rk) in table.rows if pk == "d1")
 
     # batch context: first writer wins
     assert store.get_batch_context("x") is None
@@ -398,3 +399,31 @@ def test_dlq_replay_flags_old_rows_late(tmp_path):
     replay(tmp_path, {"pm2.5_raw": "pm25"})
     df = lake_df(tmp_path)
     assert df.loc[df["device_id"] == "d7", "is_late"].item()
+
+
+def test_giant_integer_literal_is_dead_lettered():
+    raw = '{"value": ' + "9" * 5000 + "}"
+    assert validate(raw) == (None, "invalid_json")
+
+
+def test_future_readings_cannot_pin_the_watermark(proc):
+    res = proc.process_batch([reading(1, minutes=10 * 365 * 24 * 60).to_json()],
+                             received_at=T0)
+    assert (res.landed, res.reasons) == (0, {"future_event_time": 1})
+    assert proc.store.get_watermark() is None
+
+
+def test_fetch_keeps_existing_file_when_downloads_fail(tmp_path, monkeypatch):
+    import scripts.fetch_openaq as fo
+    old = tmp_path / "station_7.csv"
+    old.write_text("keep me")
+
+    def fail(*a, **k):
+        raise fo.FetchFailed("network down")
+
+    monkeypatch.setattr(fo, "fetch_day", fail)
+    fo.main(["--station", "7:Delhi", "--start", "2025-11-01", "--days", "2", "--out", str(tmp_path)])
+    assert old.read_text() == "keep me"
+    monkeypatch.setattr(fo, "fetch_day", lambda *a, **k: None)  # confirmed: no data in range
+    fo.main(["--station", "7:Delhi", "--start", "2025-11-01", "--days", "2", "--out", str(tmp_path)])
+    assert not old.exists()
