@@ -96,6 +96,41 @@ GROUP BY sensor_type;
 
 More queries live in [`sql/analytics_queries.sql`](sql/analytics_queries.sql).
 
+## 🛰️ Device-fleet emulator
+
+`emulator/` turns real air-quality data into a live stream from a fleet of virtual sensors, then breaks it the way real IoT networks do. It is the load generator and chaos harness for the streaming pipeline.
+
+- **Real data replay**: reads the [OpenAQ](https://openaq.org) public archive (`scripts/fetch_openaq.py`, no API key). Each station can drive many virtual devices (`--replicas`) with small seeded noise, so a few real stations scale to thousands of devices. A synthetic fallback with a diurnal PM2.5 cycle is built in.
+- **Fault injection**: duplicates (retransmits), out-of-order and late packets, four kinds of malformed payload, and devices that go offline and flush their backlog in a burst on reconnect.
+- **Ground-truth manifest**: every injected fault is counted, including `expected_valid_unique`, the exact number of rows a correct pipeline must land. Pipeline correctness is checked against it, not eyeballed.
+- **Load control**: `--rate` caps packets per second; uncapped it generates ~76k packets/s on a 2-core machine.
+- **Sinks**: stdout, JSONL file or Azure Event Hubs (`pip install -r requirements-emulator.txt`).
+
+```bash
+# Real data: fetch two weeks for some stations (ids from explore.openaq.org)
+python scripts/fetch_openaq.py --station <ID>:Delhi --station <ID>:Bengaluru --start 2025-11-01 --days 14
+
+# 50 virtual devices per station, chaos on, 500 packets/s into Event Hubs
+python -m emulator --source replay --data "data/openaq/*.csv" --replicas 50 \
+    --chaos dup=0.02,reorder=0.05,late=0.02,malformed=0.01,dropout=0.001 \
+    --rate 500 --sink eventhub --manifest out/manifest.json
+
+# Offline: synthetic fleet to a file
+python -m emulator --source synthetic --devices 1000 --chaos dup=0.02,late=0.02 --sink jsonl:out/stream.jsonl
+```
+
+Sample manifest (1,000 synthetic devices, 24 h, chaos as above):
+
+| Metric | Value |
+|---|---:|
+| Source readings | 192,000 |
+| Packets sent | 195,793 |
+| Duplicates | 3,793 |
+| Reordered / late | 9,760 / 3,952 |
+| Malformed | 1,923 |
+| Offline episodes / backlog readings | 85 / 1,605 |
+| **Expected valid unique rows** | **190,077** |
+
 ## 🧰 Tech stack
 
 | Layer | Tool |
@@ -139,12 +174,13 @@ The Function reads its storage connection from `AzureWebJobsStorage` and writes 
 
 ## 🧪 Tests
 
-11 pytest cases, **96% line coverage** on the pipeline code (`function_app.py`, `schemas/`, `scripts/split_valid_invalid.py`; the 3 uncovered lines are the script's `__main__` block).
+22 pytest cases (11 for the emulator, 95% coverage on it). **96% line coverage** on the pipeline code (`function_app.py`, `schemas/`, `scripts/split_valid_invalid.py`; the 3 uncovered lines are the script's `__main__` block).
 
 | Suite | Covers |
 |---|---|
 | `test_schema.py` | Per-sensor range checks, nulls, invalid categories |
 | `test_split.py` | Row routing and reason codes for each failure type |
+| `test_emulator.py` | Emulator: lossless clean stream, every injected fault reconciled against the manifest, event-order breaks, dropout bursts, determinism, OpenAQ replay, CLI end to end |
 | `test_function_app.py` | The real blob-trigger handler with Azure Storage mocked: Parquet + quarantine outputs, nested blob paths, clean batches with no quarantine file, and storage outages surfacing as errors |
 
 ## 🧭 Design decisions
@@ -173,6 +209,8 @@ Consumption-tier Functions (1M free executions/month), Blob Storage and pay-per-
 
 ## 🗺️ Roadmap
 
+- [x] Device-fleet emulator with fault injection and ground-truth manifest
+- [ ] Event Hubs ingestion with dedup and late-data handling
 - [ ] Partition Parquet by date and `sensor_type`
 - [ ] Schema evolution for new sensor types
 - [ ] Service Bus dead-letter queue with alerting
@@ -185,7 +223,8 @@ Consumption-tier Functions (1M free executions/month), Blob Storage and pay-per-
 stratoflow/
 ├── function_app.py        # Azure Function: blob trigger -> validate -> Parquet
 ├── schemas/               # Validation schema and sensor ranges
-├── scripts/               # Data generation, split, Parquet conversion
+├── emulator/              # Device-fleet emulator: replay, chaos, sinks
+├── scripts/               # Data fetch/generation, split, Parquet conversion
 ├── tests/                 # Pytest suite
 ├── sql/                   # Synapse analytics queries
 ├── terraform/             # IaC: storage, Synapse, IAM

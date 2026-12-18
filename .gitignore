@@ -29,3 +29,4 @@ obj/
 .DS_Store
 Thumbs.db.coverage
 .pytest_cache/
+out/
