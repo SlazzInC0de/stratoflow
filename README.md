@@ -157,7 +157,7 @@ Tools: `pipeline.reconcile` (lake vs manifest), `pipeline.compact`, `pipeline.re
 
 - **Real data replay**: reads the [OpenAQ](https://openaq.org) public archive (`scripts/fetch_openaq.py`, no API key). Each station can drive many virtual devices (`--replicas`) with small seeded noise, so a few real stations scale to thousands of devices. A synthetic fallback with a diurnal PM2.5 cycle is built in.
 - **Fault injection**: duplicates (retransmits), out-of-order and late packets, four kinds of malformed payload, and devices that go offline and flush their backlog in a burst on reconnect.
-- **Ground-truth manifest**: every injected fault is counted, including `expected_valid_unique`, the exact number of rows a correct pipeline must land. Pipeline correctness is checked against it, not eyeballed.
+- **Ground-truth manifest**: every injected fault is counted, including `expected_valid_unique`, the exact number of rows a correct pipeline must land. Pipeline correctness is checked against it, not eyeballed. Faults already present in real data (negative PM2.5, humidity above 100%) are judged by the pipeline's own rules and counted separately as `source_faults`.
 - **Load control**: `--rate` caps packets per second; uncapped it generates ~78k packets/s on a 2-core machine.
 - **Sinks**: stdout, JSONL file or Azure Event Hubs (`pip install -r requirements-emulator.txt`).
 

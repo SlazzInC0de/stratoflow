@@ -277,3 +277,22 @@ def test_synthetic_naive_start_becomes_utc():
     from datetime import datetime
     r = next(synthetic_source(devices=1, hours=1, start=datetime(2026, 1, 1)))
     assert r.event_time.endswith("+00:00")
+
+
+def test_real_sensor_faults_are_counted_separately(tmp_path):
+    from pipeline.local import run as local_run
+    from pipeline.reconcile import reconcile
+    rows = []
+    for hour, value in enumerate([80.0, -12.0, 1050.0, 95.0]):  # two real sensor faults
+        rows.append({"location_id": 1, "sensors_id": 1, "location": "Noida", "datetime": f"2025-11-01T0{hour}:00:00+05:30",
+                     "lat": 28.6, "lon": 77.3, "parameter": "pm25", "units": "ug/m3", "value": value, "city": "Noida"})
+    src = tmp_path / "s.csv"
+    pd.DataFrame(rows).to_csv(src, index=False)
+    engine = ChaosEngine(ChaosConfig(duplicate_rate=1.0))  # every packet sent twice
+    stream = tmp_path / "stream.jsonl"
+    stream.write_text("\n".join(engine.run(replay_source([src]))) + "\n")
+    m = engine.manifest.to_dict()
+    assert m["source_faults"] == {"out_of_range": 2} and m["source_fault_packets"] == 4
+    assert (m["expected_valid_unique"], m["expected_dead_letters"]) == (2, 4)
+    local_run(str(stream), str(tmp_path / "lake"))
+    assert reconcile(tmp_path / "lake", m)["passed"]

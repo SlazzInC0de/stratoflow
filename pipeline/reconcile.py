@@ -32,12 +32,15 @@ def lake_stats(lake: str | Path) -> dict:
 
 def reconcile(lake: str | Path, manifest: dict) -> dict:
     stats = lake_stats(lake)
+    # older manifests have no source-fault accounting
+    expected_dead = manifest.get("expected_dead_letters", manifest["malformed_total"])
     checks = {
         "no_duplicates_landed": stats["duplicate_rows"] == 0,
         "every_valid_event_landed": stats["unique_events"] == manifest["expected_valid_unique"],
-        "every_malformed_packet_dead_lettered": stats["dead_lettered"] == manifest["malformed_total"],
+        "every_bad_packet_dead_lettered": stats["dead_lettered"] == expected_dead,
     }
-    expected = {"valid_unique": manifest["expected_valid_unique"], "malformed": manifest["malformed_total"]}
+    expected = {"valid_unique": manifest["expected_valid_unique"], "dead_letters": expected_dead,
+                "of_which_source_faults": manifest.get("source_faults_total", 0)}
     return {"lake": stats, "expected": expected, "checks": checks, "passed": all(checks.values())}
 
 
