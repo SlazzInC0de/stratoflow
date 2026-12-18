@@ -149,7 +149,7 @@ Tools: `pipeline.reconcile` (lake vs manifest), `pipeline.compact`, `pipeline.re
 
 ## 🗺️ Dashboard
 
-`dashboard/` is a Vite + Three.js console: the fleet as pillars on a 3D map of the subcontinent (landmass only) coloured on the CPCB PM2.5 scale, packets flowing to the lake or dead letters, a ground-truth ledger, an incident feed, and sliders to inject chaos. Click a pillar for a 3D model of that monitor and its recent readings. Demo mode simulates the fleet and pipeline in the browser; live mode reads batch stats from the Function over SignalR. See [`dashboard/README.md`](dashboard/README.md).
+`dashboard/` is a Vite + Three.js console: the fleet as pillars on a 3D map of India (boundaries as recognised by India) coloured on the CPCB PM2.5 scale, packets flowing to the lake or dead letters, a ground-truth ledger, an incident feed, and sliders to inject chaos. Click a pillar for a 3D model of that monitor and its recent readings. Demo mode simulates the fleet and pipeline in the browser; live mode reads batch stats from the Function over SignalR. See [`dashboard/README.md`](dashboard/README.md).
 
 ## 🛰️ Device-fleet emulator
 

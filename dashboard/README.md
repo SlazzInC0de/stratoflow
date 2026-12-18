@@ -10,7 +10,7 @@ npm install
 npm run dev                 # http://localhost:5173
 npm run build               # static site in dist/ (Azure Static Web Apps)
 SINGLE=1 npm run build      # one self-contained HTML file in dist-single/
-node scripts/build-land.mjs # regenerate the clipped coastline data
+node scripts/build-land.mjs <ne_10m_admin_0_countries_ind.geojson>  # regenerate map data
 ```
 
-The map shows landmass only (Natural Earth 1:50m via `world-atlas`), with no political borders.
+The map uses Natural Earth's India point-of-view boundaries (`ne_10m_admin_0_countries_ind`), i.e. borders as recognised by India, clipped and simplified by `scripts/build-land.mjs`.

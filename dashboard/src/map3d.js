@@ -1,32 +1,31 @@
 import * as THREE from 'three'
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js'
 import { BOX } from './geo.js'
-import landPolys from './land-subcontinent.json'
+import countries from './land-subcontinent.json'
+import { Line2 } from 'three/examples/jsm/lines/Line2.js'
+import { LineMaterial } from 'three/examples/jsm/lines/LineMaterial.js'
+import { LineGeometry } from 'three/examples/jsm/lines/LineGeometry.js'
 import { CITIES, aqiBand, OFFLINE_COLOR } from './sim.js'
 
-// Landmass only (no political borders), pre-clipped to the subcontinent by
-// scripts/build-land.mjs from Natural Earth via world-atlas.
+// Country shapes and borders as recognised by India (Natural Earth's India
+// point-of-view dataset), pre-clipped and simplified by scripts/build-land.mjs.
 const CENTER = { lon: 81.5, lat: 22 }
 const K = 1 // world units per degree
 
 export const project = (lon, lat) =>
   new THREE.Vector3((lon - CENTER.lon) * K, 0, -(lat - CENTER.lat) * K)
 
-function landGeometry() {
+const toShapePt = ([lon, lat]) => {
+  const v = project(lon, lat)
+  return new THREE.Vector2(v.x, -v.z)
+}
+
+function landGeometry(polys) {
   const shapes = []
-  for (const poly of landPolys) {
-    const outer = poly[0]
-    if (outer.length < 3) continue
-    const shape = new THREE.Shape(outer.map(([lon, lat]) => {
-      const v = project(lon, lat)
-      return new THREE.Vector2(v.x, -v.z)
-    }))
-    for (const h of poly.slice(1)) {
-      if (h.length >= 3) shape.holes.push(new THREE.Path(h.map(([lon, lat]) => {
-        const v = project(lon, lat)
-        return new THREE.Vector2(v.x, -v.z)
-      })))
-    }
+  for (const poly of polys) {
+    if (poly[0].length < 3) continue
+    const shape = new THREE.Shape(poly[0].map(toShapePt))
+    for (const h of poly.slice(1)) if (h.length >= 3) shape.holes.push(new THREE.Path(h.map(toShapePt)))
     shapes.push(shape)
   }
   const g = new THREE.ExtrudeGeometry(shapes, { depth: 0.35, bevelEnabled: false })
@@ -50,7 +49,7 @@ export class SensorMap {
     container.appendChild(this.renderer.domElement)
 
     this.scene = new THREE.Scene()
-    this.scene.fog = new THREE.Fog(0xd9dfe2, 38, 80)
+    this.scene.fog = new THREE.Fog(0xd9dfe2, 40, 85)
     this.camera = new THREE.PerspectiveCamera(36, 1, 0.1, 200)
     this.camera.position.set(3, 32, 31)
 
@@ -77,10 +76,27 @@ export class SensorMap {
     sea.receiveShadow = true
     this.scene.add(sea)
 
-    const ground = new THREE.Mesh(landGeometry(),
-      new THREE.MeshStandardMaterial({ color: 0xeef1f0, roughness: 0.95 }))
-    ground.receiveShadow = true
-    this.scene.add(ground)
+    // India in the lightest tone, neighbours a step darker, borders on top
+    const india = countries.find((c) => c.a3 === 'IND')
+    const others = countries.filter((c) => c.a3 !== 'IND')
+    const landMat = (color) => new THREE.MeshStandardMaterial({ color, roughness: 0.95 })
+    for (const [polys, color] of [[india.fills, 0xf6f7f6], [others.flatMap((c) => c.fills), 0xdde3e5]]) {
+      const mesh = new THREE.Mesh(landGeometry(polys), landMat(color))
+      mesh.receiveShadow = true
+      this.scene.add(mesh)
+    }
+    this.borderMats = []
+    const addLines = (lines, color, width, opacity) => {
+      const mat = new LineMaterial({ color, linewidth: width, transparent: opacity < 1, opacity })
+      this.borderMats.push(mat)
+      for (const line of lines) {
+        const geo = new LineGeometry()
+        geo.setPositions(line.flatMap(([lon, lat]) => { const v = project(lon, lat); return [v.x, 0.01, v.z] }))
+        this.scene.add(new Line2(geo, mat))
+      }
+    }
+    addLines(others.flatMap((c) => c.lines), 0x7d8b91, 1, 0.8)
+    addLines(india.lines, 0x17262e, 1.8, 1)
 
     // faint lat/lon grid at 5 degrees: reads as a survey sheet, not decoration
     const grid = new THREE.Group()
@@ -166,6 +182,7 @@ export class SensorMap {
     const { clientWidth: w, clientHeight: h } = this.container
     if (!w || !h) return
     this.renderer.setSize(w, h, false)
+    for (const m of this.borderMats || []) m.resolution.set(w, h)
     this.camera.aspect = w / h
     this.camera.fov = w / h < 1 ? 50 : 36
     this.camera.updateProjectionMatrix()
