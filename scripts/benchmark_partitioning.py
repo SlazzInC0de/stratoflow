@@ -14,11 +14,13 @@ bills (USD 5 per TB, 10 MB minimum per query). The query is also executed with
 DuckDB on each layout to check the answers match and to time it.
 
     python scripts/benchmark_partitioning.py --devices 500 --days 14
+    python scripts/benchmark_partitioning.py --data "data/openaq/*.csv" --replicas 20 --city Delhi
 """
 
 from __future__ import annotations
 
 import argparse
+import glob
 import json
 import shutil
 import sys
@@ -32,15 +34,16 @@ import pyarrow.dataset as ds
 import pyarrow.parquet as pq
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-from emulator.sources import synthetic_source  # noqa: E402
+from emulator.sources import replay_source, synthetic_source  # noqa: E402
 from pipeline.processor import city_slug  # noqa: E402
 
 QUERY_COLUMNS = ["sensor_type", "value", "event_time"]  # + city/date filters
 USD_PER_TB = 5.0
 
 
-def build_frame(devices: int, days: int) -> pd.DataFrame:
-    rows = [r.__dict__ for r in synthetic_source(devices=devices, hours=24 * days)]
+def build_frame(devices: int, days: int, data: list[str] | None = None, replicas: int = 1) -> pd.DataFrame:
+    source = replay_source(data, replicas=replicas) if data else synthetic_source(devices=devices, hours=24 * days)
+    rows = [r.__dict__ for r in source]
     df = pd.DataFrame(rows)
     df["event_time"] = pd.to_datetime(df["event_time"], utc=True)
     df["date"] = df["event_time"].dt.strftime("%Y-%m-%d")
@@ -69,12 +72,14 @@ def timed(sql: str, repeat: int = 3) -> tuple[pd.DataFrame, float]:
     return result, best
 
 
-def run(devices: int, days: int, out: Path, city: str = "Delhi") -> dict:
+def run(devices: int, days: int, out: Path, city: str = "Delhi",
+        data: list[str] | None = None, replicas: int = 1) -> dict:
     if out.exists():
         shutil.rmtree(out)
     out.mkdir(parents=True)
-    df = build_frame(devices, days)
-    day = sorted(df["date"].unique())[days // 2]
+    df = build_frame(devices, days, data, replicas)
+    dates = sorted(df["date"].unique())
+    day = dates[len(dates) // 2]
     slug = city_slug(city)
 
     csv_path = out / "flat.csv"
@@ -110,7 +115,8 @@ def run(devices: int, days: int, out: Path, city: str = "Delhi") -> dict:
     same = all(results[n]["avg_pm25"].round(1).equals(results["csv"]["avg_pm25"].round(1)) for n in results)
 
     report = {
-        "rows": len(df), "devices": devices, "days": days, "query": f"hourly avg PM2.5, {city}, {day}",
+        "rows": len(df), "source": "openaq replay" if data else "synthetic",
+        "devices": int(df["device_id"].nunique()), "days": len(dates), "query": f"hourly avg PM2.5, {city}, {day}",
         "answers_match": bool(same), "partition_files": sum(1 for _ in part_root.rglob("*.parquet")),
         "layouts": {},
     }
@@ -130,8 +136,12 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--devices", type=int, default=500)
     p.add_argument("--days", type=int, default=14)
     p.add_argument("--out", default="out/bench")
+    p.add_argument("--data", nargs="*", default=None, help="OpenAQ replay CSVs (default: synthetic data)")
+    p.add_argument("--replicas", type=int, default=1, help="Virtual devices per real station")
+    p.add_argument("--city", default="Delhi", help="City name to query (must exist in the data)")
     args = p.parse_args(argv)
-    print(json.dumps(run(args.devices, args.days, Path(args.out)), indent=2))
+    files = [f for pattern in (args.data or []) for f in sorted(glob.glob(pattern))] or None
+    print(json.dumps(run(args.devices, args.days, Path(args.out), args.city, files, args.replicas), indent=2))
     return 0
 
 
