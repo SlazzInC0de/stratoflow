@@ -251,7 +251,7 @@ az storage blob download-batch -d out/azure-lake -s lake --account-name stratofl
 python -m pipeline.reconcile --lake out/azure-lake --manifest out/manifest-azure.json
 ```
 
-Event Hubs bills by the hour even when idle: `terraform destroy -target azurerm_eventhub_namespace.main` after a test run, and `terraform apply` to bring it back.
+Event Hubs bills by the hour even when idle. To stop it after a test run, `terraform destroy -target azurerm_eventhub_namespace.main` (Terraform also removes the Function App, whose settings depend on it; check the plan it prints), then `terraform apply` and `func azure functionapp publish` to bring both back.
 
 ## 🧪 Tests
 
@@ -275,6 +275,8 @@ Event Hubs bills by the hour even when idle: `terraform destroy -target azurerm_
 | **Overwrite outputs** (`overwrite=True`) | Re-processing the same upload is idempotent | Two different uploads with the same file name overwrite each other |
 | **Parquet + Synapse Serverless** | Columnar, queryable in place, billed per TB scanned | Not a real-time store; queries take seconds, not milliseconds |
 | **Dedup key `(device_id, seq)` owned by a batch, per-batch context** | Retries are the normal failure mode of Event Hubs triggers; a batch keeps its own keys and the state it started from, so a retry rewrites identical rows rather than dropping or re-flagging them. Watermark and device maxima only move forward (ETag-guarded), so concurrent partitions cannot drag them back | A crash between writing files and committing keys, followed by a redelivery with *different* batch boundaries, could land a row twice; `dbo.readings_dedup_audit` and `pipeline.reconcile` catch it |
+| **Retry, then park** | An Event Hubs trigger does not redeliver a batch whose function failed; its checkpoint moves on. The first live run lost 30 of ~230 batches that way with no visible error. Now each batch is retried 5 times with exponential backoff (safe because processing is idempotent), and a batch that still fails is written raw to `failed_batches/` for `pipeline.replay_dlq` | A poison batch costs about a minute of retries before it is parked |
+| **Lateness per device, not one global watermark** | Event Hubs partitions are consumed at different speeds; with a global watermark a fast partition made 59% of readings in slower ones look late | Cross-device skew is not flagged, only a device's own delayed readings |
 | **Land late data, flag it** | A reading from a sensor that was offline for an hour is still a true reading | Partitions are never truly closed; compaction folds in late files on its next run |
 | **One small file per batch, then compaction** | Small deterministic files make retries safe | Query engines hate small files, so `pipeline.compact` merges partitions once they are older than Event Hubs retention (no redelivery possible), writing the merged file before deleting parts. It runs on a local copy of the lake for now |
 | **Terraform with imported resources** | Resources first created by CLI are now version-controlled and reproducible | `apply` stays manual because the institutional tenant blocks service principals |

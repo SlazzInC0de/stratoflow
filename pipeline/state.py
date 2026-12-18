@@ -6,7 +6,11 @@ uniquely, and retransmits reuse it. Each committed key keeps the batch that
 committed it first, so a retried batch keeps its own rows (and overwrites its
 own files) instead of treating them as duplicates.
 
-The watermark and device maxima only ever move forward, so two workers on
+Lateness is judged per device: a reading is late when it is older than that
+device's own event-time high-water mark minus the allowed lateness. A single
+global watermark does not work with partitioned streams, because partitions
+are consumed at different speeds and a fast one would make every reading in a
+slow one look late. All marks only ever move forward, so two workers on
 different Event Hubs partitions cannot drag them back. Each batch records the
 state it started from (its context) before it writes anything; a retry of that
 batch reads the same context and so flags exactly the same rows late or out of
@@ -30,6 +34,8 @@ class StateStore(Protocol):
     def advance_watermark(self, value: datetime) -> None: ...
     def get_device_max(self, devices: Iterable[str]) -> dict[str, int]: ...
     def advance_device_max(self, maxima: dict[str, int]) -> None: ...
+    def get_device_hw(self, devices: Iterable[str]) -> dict[str, datetime]: ...
+    def advance_device_hw(self, marks: dict[str, datetime]) -> None: ...
     def get_batch_context(self, batch_id: str) -> dict | None: ...
     def save_batch_context(self, batch_id: str, context: dict) -> None: ...
 
@@ -41,6 +47,7 @@ class MemoryStore:
         self._keys: dict[Key, str] = {}
         self._watermark: datetime | None = None
         self._max: dict[str, int] = {}
+        self._hw: dict[str, datetime] = {}
         self._contexts: dict[str, str] = {}
 
     def lookup(self, keys):
@@ -65,6 +72,14 @@ class MemoryStore:
             if s > self._max.get(d, 0):
                 self._max[d] = s
 
+    def get_device_hw(self, devices):
+        return {d: self._hw[d] for d in devices if d in self._hw}
+
+    def advance_device_hw(self, marks):
+        for d, t in marks.items():
+            if d not in self._hw or t > self._hw[d]:
+                self._hw[d] = t
+
     def get_batch_context(self, batch_id):
         ctx = self._contexts.get(batch_id)
         return json.loads(ctx) if ctx is not None else None
@@ -81,6 +96,7 @@ class TableStore:
 
     - dedup keys: PartitionKey = device_id, RowKey = zero-padded seq, `batch` = first owner
     - device max: PartitionKey = device_id, RowKey = "~max" (sorts after every seq row)
+    - device event-time high-water mark: PartitionKey = device_id, RowKey = "~hw"
     - watermark:  PartitionKey = "__meta__", RowKey = "watermark"
     - contexts:   PartitionKey = "__batch__", RowKey = batch_id
 
@@ -88,7 +104,7 @@ class TableStore:
     retry instead of overwriting each other.
     """
 
-    META_PK, META_RK, MAX_RK, BATCH_PK = "__meta__", "watermark", "~max", "__batch__"
+    META_PK, META_RK, MAX_RK, HW_RK, BATCH_PK = "__meta__", "watermark", "~max", "~hw", "__batch__"
 
     def __init__(self, connection_string: str, table_name: str = "dedup") -> None:
         from azure.data.tables import TableServiceClient
@@ -188,6 +204,22 @@ class TableStore:
     def advance_device_max(self, maxima):
         for d, s in maxima.items():
             self._advance(d, self.MAX_RK, "seq", int(s), lambda new, old: new > int(old))
+
+    def get_device_hw(self, devices):
+        from azure.core.exceptions import ResourceNotFoundError
+
+        out = {}
+        for d in set(devices):
+            try:
+                out[d] = datetime.fromisoformat(self._table.get_entity(d, self.HW_RK)["value"])
+            except ResourceNotFoundError:
+                pass
+        return out
+
+    def advance_device_hw(self, marks):
+        for d, t in marks.items():
+            self._advance(d, self.HW_RK, "value", t.isoformat(),
+                          lambda new, old: datetime.fromisoformat(new) > datetime.fromisoformat(old))
 
     def get_batch_context(self, batch_id):
         from azure.core.exceptions import ResourceNotFoundError
