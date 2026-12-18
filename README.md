@@ -28,9 +28,9 @@
 | | |
 |---|---|
 | 🛰️ **Real data, real faults** | An emulator replays OpenAQ air-quality data from thousands of virtual sensors and injects duplicates, reordering, late packets, corrupt payloads and dropouts. |
-| 🎯 **No loss, no double counting** | Under chaos and forced batch retries, 190,062 of 190,062 valid readings landed, 0 duplicates, all 1,938 bad packets dead-lettered, checked against the emulator's ground-truth manifest (local run; see the caveats under Design decisions). |
+| 🎯 **No loss, no double counting** | On 14 days of real CPCB data replayed through chaos and forced batch retries, 851,374 of 851,374 valid readings landed, 0 duplicates, all 9,768 bad packets dead-lettered (including 1,126 real sensor faults), checked against the emulator's ground-truth manifest (local run; see the caveats under Design decisions). |
 | ⏱️ **Late data handled** | An event-time watermark flags late readings and files them under the day they happened, not the day they arrived. |
-| 🔎 **96.8% less data scanned** | Date and city partitioning cuts the bytes a dashboard query scans versus flat Parquet (99.9% versus CSV), on 1.34M rows. |
+| 🔎 **96% less data scanned** | Date and city partitioning cuts the bytes a dashboard query scans by 96.2% versus flat Parquet (99.9% versus CSV), on 861k real readings. |
 | ♻️ **Replayable dead letters** | Bad packets are kept raw; after a fix, replay recovers what it can without re-landing anything. |
 | 🗺️ **Live 3D console** | A dashboard with the sensor fleet on a 3D map, packets flowing through the pipeline and chaos controls to break it. |
 | 🏗️ **100% IaC** | Storage, Event Hubs, dedup table, SignalR, Synapse and RBAC in Terraform. |
@@ -122,30 +122,38 @@ Each Event Hubs batch goes through `pipeline/processor.py`:
 4. **Write** Parquet partitioned by date and city with a deterministic file name per batch, so a retry overwrites instead of duplicating.
 5. **Commit** dedup keys and the watermark only after the data is written.
 
-Measured locally on the emulator's 1,000-device, 24-hour chaos run (`python -m pipeline.local --input out/stream.jsonl --manifest out/manifest.json --retry-rate 0.1`, stream and manifest from the emulator command below):
+### Results on real data
+
+**Data:** 14 days (1 to 14 Nov 2025, Delhi's smog season) from 7 government reference monitors in the OpenAQ archive: Anand Vihar and the US Embassy (Delhi), Sector 62 (Noida), Lalbagh (Lucknow), Fort William (Kolkata), Bandra Kurla Complex (Mumbai) and Bapuji Nagar (Bengaluru). Each station drove 20 virtual sensors: **861,120 readings from 140 devices**, PM2.5 peaking above 500 µg/m³.
+
+**Run:** emulator with 2% duplicates, 5% reordering, 2% late packets, 1% corrupt payloads and 0.1% dropouts, then `python -m pipeline.local --retry-rate 0.1`, which re-delivers 1 batch in 10 the way a crashed Function would:
 
 | Check | Result |
 |---|---:|
-| Packets in (incl. 3,771 duplicates) | 195,771 |
-| Valid unique readings landed / expected | **190,062 / 190,062** |
+| Packets in (incl. 17,149 duplicates) | 878,269 |
+| Valid unique readings landed / expected | **851,374 / 851,374** |
 | Duplicate rows in the lake | **0** |
-| Dead-lettered / malformed injected | 1,938 / 1,938 |
-| Batches retried | 40 of 392, output identical to a run with no retries |
-| Late readings flagged / out-of-order | 1,949 / 6,176 |
-| Throughput (single process, laptop-class CPU) | ~18,000 packets/s |
-| Files after compaction | 2,352 → 6 |
+| Dead-lettered / expected | **9,768 / 9,768** |
+| ...of which real sensor faults (negative PM2.5, 1,050 µg/m³ spikes, humidity over 100%) | 1,126 readings, 1,148 packets |
+| Batches retried | 191 of 1,757 |
+| Late readings flagged / out-of-order | 18,912 / 13,927 |
+| Throughput (single process, Windows laptop) | ~9,300 packets/s |
+| Files after compaction | 9,333 → 84 |
+| Dead letters recovered by replay after a sensor-alias fix | 2,114 of 9,768 (the rest are truly corrupt) |
 
-**Partitioning benchmark** (`scripts/benchmark_partitioning.py`, 1.34M readings, query: hourly PM2.5 for one city on one day; bytes from Parquet column-chunk metadata, which is what Synapse Serverless bills on):
+The 22-packet gap between duplicates sent (17,149) and duplicates dropped (17,127) is the retransmitted copies of faulty readings, which go to the dead-letter store instead; the manifest accounts for every one.
+
+**Partitioning benchmark** (`scripts/benchmark_partitioning.py --data "data/openaq/*.csv" --replicas 20 --city Delhi`; query: hourly PM2.5 for Delhi on 7 Nov 2025; bytes from Parquet column-chunk metadata, which is what Synapse Serverless bills on; all three layouts return identical answers):
 
 | Layout | Bytes scanned | vs CSV |
 |---|---:|---:|
-| CSV | 133.4 MB | baseline |
-| Flat Parquet | 2.96 MB | 97.8% less |
-| **Partitioned Parquet** | **94.9 KB** | **99.9% less** |
+| CSV | 111.2 MB | baseline |
+| Flat Parquet | 1.92 MB | 98.3% less |
+| **Partitioned Parquet** | **73.1 KB** | **99.9% less, 96.2% less than flat Parquet** |
 
-Partitioned scans stay the size of one partition as the lake grows; flat scans grow with it. At this size both Parquet layouts sit under Synapse's 10 MB per-query minimum, so the saving shows up in cost once the lake is larger.
+Partitioned scans stay the size of one partition as the lake grows; flat scans grow with it. At this size both Parquet layouts sit under Synapse's 10 MB per-query minimum, so the saving shows up in cost once the lake is larger. On a local engine the query is equally fast either way (10 to 16 ms in DuckDB); the point is bytes billed, not latency.
 
-Tools: `pipeline.reconcile` (lake vs manifest), `pipeline.compact`, `pipeline.replay_dlq --map-sensor pm2.5_raw=pm25` (recovered 463 of 1,938 dead letters; the rest are truly corrupt). Synapse views are in [`sql/streaming_views.sql`](sql/streaming_views.sql).
+Tools: `pipeline.reconcile` (lake vs manifest), `pipeline.compact`, `pipeline.replay_dlq --map-sensor pm2.5_raw=pm25`. Synapse views are in [`sql/streaming_views.sql`](sql/streaming_views.sql). A synthetic run (1,000 devices, 192,000 readings) reproduces without downloading anything; see the emulator section.
 
 ## 🗺️ Dashboard
 
