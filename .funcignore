@@ -1,1 +1,16 @@
-
+.git*
+.vscode
+.venv
+__pycache__
+.pytest_cache
+.coverage
+tests/
+dashboard/
+emulator/
+terraform/
+sql/
+data/
+out/
+local.settings.json
+requirements-emulator.txt
+*.md

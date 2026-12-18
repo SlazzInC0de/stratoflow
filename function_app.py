@@ -55,3 +55,58 @@ def stratoflow_pipeline(myblob: func.InputStream) -> None:
     except Exception:
         logging.exception("Pipeline failed for %s", myblob.name)
         raise
+
+
+# ---------------------------------------------------------------------------
+# Streaming path: Event Hubs -> validate / dedup / late data -> partitioned Parquet
+# ---------------------------------------------------------------------------
+import json  # noqa: E402
+from datetime import timedelta  # noqa: E402
+from typing import List  # noqa: E402
+
+from pipeline.processor import StreamProcessor  # noqa: E402
+from pipeline.state import TableStore  # noqa: E402
+from pipeline.writers import BlobWriter  # noqa: E402
+
+LAKE_CONTAINER = os.environ.get("LAKE_CONTAINER", "lake")
+_processor: StreamProcessor | None = None
+
+
+def get_processor() -> StreamProcessor:
+    """One processor per worker, so per-device ordering state survives between batches."""
+    global _processor
+    if _processor is None:
+        conn = os.environ["AzureWebJobsStorage"]
+        _processor = StreamProcessor(
+            TableStore(conn, os.environ.get("DEDUP_TABLE", "dedup")),
+            BlobWriter(conn, LAKE_CONTAINER),
+            allowed_lateness=timedelta(minutes=float(os.environ.get("ALLOWED_LATENESS_MIN", "10"))),
+        )
+    return _processor
+
+
+def handle_event_batch(bodies: List[str], processor: StreamProcessor) -> dict:
+    result = processor.process_batch(bodies).to_dict()
+    logging.info("Batch %s: %s", result["batch_id"], {k: v for k, v in result.items() if k != "files"})
+    return result
+
+
+@app.event_hub_message_trigger(arg_name="events", event_hub_name="%EVENTHUB_NAME%",
+                               connection="EVENTHUB_CONNECTION", cardinality="many",
+                               consumer_group="%EVENTHUB_CONSUMER_GROUP%")
+@app.generic_output_binding(arg_name="signalr", type="signalR", hub_name="stratoflow",
+                            connection_string_setting="AzureSignalRConnectionString")
+def stratoflow_stream(events: List[func.EventHubEvent], signalr: func.Out[str]) -> None:
+    """Process one Event Hubs batch. Raising lets the runtime retry from the last checkpoint."""
+    bodies = [e.get_body().decode("utf-8", "replace") for e in events]
+    stats = handle_event_batch(bodies, get_processor())
+    stats.pop("files", None)
+    signalr.set(json.dumps({"target": "batch", "arguments": [stats]}))
+
+
+@app.route(route="negotiate", auth_level=func.AuthLevel.ANONYMOUS, methods=["POST"])
+@app.generic_input_binding(arg_name="connection_info", type="signalRConnectionInfo",
+                           hub_name="stratoflow", connection_string_setting="AzureSignalRConnectionString")
+def negotiate(req: func.HttpRequest, connection_info: str) -> func.HttpResponse:
+    """Hands the dashboard a SignalR connection for live batch stats."""
+    return func.HttpResponse(connection_info, mimetype="application/json")

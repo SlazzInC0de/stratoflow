@@ -28,7 +28,7 @@ jobs:
         env:
           DISABLE_PANDERA_IMPORT_WARNING: "True"
         run: |
-          pytest -v --cov=function_app --cov=schemas --cov=scripts.split_valid_invalid --cov-report=term-missing | tee pytest-output.txt
+          pytest -v --cov=function_app --cov=schemas --cov=scripts.split_valid_invalid --cov=emulator --cov=pipeline --cov-report=term-missing | tee pytest-output.txt
 
       - name: Measure storage formats
         shell: bash

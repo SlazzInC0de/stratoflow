@@ -49,8 +49,9 @@ def storage(monkeypatch):
     return fake
 
 
-# get_functions() may only be called once per FunctionApp, so resolve the handler at import.
-HANDLER = next(iter(fa.app.get_functions())).get_user_function()
+from tests.conftest import HANDLERS  # noqa: E402
+
+HANDLER = HANDLERS["stratoflow_pipeline"]
 
 
 def run(blob):
