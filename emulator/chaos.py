@@ -7,7 +7,9 @@ backlog when they reconnect.
 
 Every fault is counted in `manifest`, so after a run you know exactly what the
 pipeline *should* have produced (e.g. `expected_valid_unique`) and can check
-it against what it actually produced.
+it against what it actually produced. Real data brings faults of its own
+(negative PM2.5, humidity above 100%); those are counted separately as
+`source_faults`, judged by the pipeline's own validation rules.
 
 Delays are measured in packets rather than wall-clock seconds, which keeps runs
 deterministic and testable; at a send rate of R packets/s a delay of N packets
@@ -25,6 +27,7 @@ from dataclasses import dataclass, field, asdict
 from typing import Iterable, Iterator
 
 from emulator.models import Reading
+from pipeline.validation import validate
 
 MALFORMED_KINDS = ("missing_field", "non_numeric_value", "truncated_json", "unknown_sensor_type")
 
@@ -78,21 +81,38 @@ class Manifest:
     malformed: Counter = field(default_factory=Counter)
     dropouts: int = 0                 # offline episodes
     backlog_flushed: int = 0          # readings delivered in reconnect bursts
+    # readings the *source* got wrong (real sensor faults, e.g. negative PM2.5),
+    # by the pipeline's own reason code; not injected by the emulator
+    source_faults: Counter = field(default_factory=Counter)
+    source_fault_packets: int = 0     # packets carrying them, retransmits included
 
     @property
     def malformed_total(self) -> int:
         return sum(self.malformed.values())
 
     @property
+    def source_faults_total(self) -> int:
+        return sum(self.source_faults.values())
+
+    @property
     def expected_valid_unique(self) -> int:
         """Rows a correct pipeline should land after dedup and quarantine."""
-        return self.readings - self.malformed_total
+        return self.readings - self.malformed_total - self.source_faults_total
+
+    @property
+    def expected_dead_letters(self) -> int:
+        """Packets a correct pipeline should dead-letter: every corrupted packet
+        plus every copy of a reading the sensor itself got wrong."""
+        return self.malformed_total + self.source_fault_packets
 
     def to_dict(self) -> dict:
         d = asdict(self)
         d["malformed"] = dict(self.malformed)
         d["malformed_total"] = self.malformed_total
+        d["source_faults"] = dict(self.source_faults)
+        d["source_faults_total"] = self.source_faults_total
         d["expected_valid_unique"] = self.expected_valid_unique
+        d["expected_dead_letters"] = self.expected_dead_letters
         return d
 
 
@@ -154,6 +174,10 @@ class ChaosEngine:
                 if rng.random() < c.duplicate_rate:
                     packets.append(packets[0])
                     self.manifest.duplicates += 1
+                _, reason = validate(packets[0])  # the pipeline's own rules
+                if reason is not None:
+                    self.manifest.source_faults[reason] += 1
+                    self.manifest.source_fault_packets += len(packets)
 
             device = reading.device_id
             if device not in self._offline and rng.random() < c.dropout_rate:
