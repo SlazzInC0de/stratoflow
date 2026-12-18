@@ -6,8 +6,9 @@ For each batch of raw packets (one Event Hubs trigger invocation):
 2. Drop duplicates: within the batch, and against keys committed by *other*
    batches. Keys this same batch committed on an earlier attempt are kept, so
    a retry rewrites the same rows instead of losing them.
-3. Flag late events (event time behind the high-water mark minus the allowed
-   lateness) and out-of-order events (seq below the device's highest seen).
+3. Flag late events (event time behind the device's own high-water mark minus
+   the allowed lateness) and out-of-order events (seq below the device's
+   highest seen).
    Both are judged against the state recorded when the batch first ran, so a
    retry flags the same rows. Late events are still landed, in the partition
    of the day they happened.
@@ -87,9 +88,9 @@ class StreamProcessor:
                 devices.add(rec["device_id"])
         ctx = self.store.get_batch_context(batch_id)
         if ctx is None:
-            wm = self.store.get_watermark()
+            hw = self.store.get_device_hw(devices)
             ctx = {"received_at": (received_at or datetime.now(timezone.utc)).isoformat(),
-                   "watermark": wm.isoformat() if wm else None,
+                   "device_hw": {d: t.isoformat() for d, t in hw.items()},
                    "max_seq": self.store.get_device_max(devices)}
             self.store.save_batch_context(batch_id, ctx)
             ctx = self.store.get_batch_context(batch_id) or ctx  # another worker may have won the race
@@ -121,17 +122,18 @@ class StreamProcessor:
             seen.add(key)
             fresh.append(r)
 
-        # 3. lateness and ordering, judged against the batch's starting context
-        high_water = datetime.fromisoformat(ctx["watermark"]) if ctx["watermark"] else None
+        # 3. lateness and ordering, per device, judged against the batch's starting context
+        device_hw = {d: datetime.fromisoformat(t) for d, t in ctx.get("device_hw", {}).items()}
         max_seq = {d: int(v) for d, v in ctx["max_seq"].items()}
         for r in fresh:
-            et = r["event_time"]
-            r["is_late"] = bool(high_water is not None and et < high_water - self.allowed_lateness)
-            if high_water is None or et > high_water:
-                high_water = et
-            prev = max_seq.get(r["device_id"], 0)
+            d, et = r["device_id"], r["event_time"]
+            mark = device_hw.get(d)
+            r["is_late"] = bool(mark is not None and et < mark - self.allowed_lateness)
+            if mark is None or et > mark:
+                device_hw[d] = et
+            prev = max_seq.get(d, 0)
             r["is_out_of_order"] = r["seq"] < prev
-            max_seq[r["device_id"]] = max(prev, r["seq"])
+            max_seq[d] = max(prev, r["seq"])
         result.late = sum(r["is_late"] for r in fresh)
         result.out_of_order = sum(r["is_out_of_order"] for r in fresh)
 
@@ -159,9 +161,11 @@ class StreamProcessor:
 
         # 5. commit only after the data is safely written; state only moves forward
         self.store.commit([(r["device_id"], r["seq"]) for r in fresh], batch_id)
-        if high_water is not None:
-            self.store.advance_watermark(high_water)
-        self.store.advance_device_max({r["device_id"]: max_seq[r["device_id"]] for r in fresh})
+        touched = {r["device_id"] for r in fresh}
+        self.store.advance_device_max({d: max_seq[d] for d in touched})
+        self.store.advance_device_hw({d: device_hw[d] for d in touched})
+        if fresh:
+            self.store.advance_watermark(max(device_hw[d] for d in touched))  # pipeline-wide, for monitoring
 
         result.landed = len(fresh)
         result.dead_lettered = len(dead)

@@ -64,7 +64,9 @@ import json  # noqa: E402
 from datetime import timedelta  # noqa: E402
 from typing import List  # noqa: E402
 
-from pipeline.processor import StreamProcessor  # noqa: E402
+from datetime import datetime, timezone  # noqa: E402
+
+from pipeline.processor import StreamProcessor, batch_id_for  # noqa: E402
 from pipeline.state import TableStore  # noqa: E402
 from pipeline.writers import BlobWriter  # noqa: E402
 
@@ -91,17 +93,55 @@ def handle_event_batch(bodies: List[str], processor: StreamProcessor) -> dict:
     return result
 
 
+MAX_RETRIES = 5
+
+
+def park_failed_batch(bodies: List[str], error: BaseException) -> str | None:
+    """Last resort once retries are used up: keep the raw batch so it can be replayed.
+    Event Hubs moves its checkpoint past a batch that keeps failing, so without this
+    the batch would be gone."""
+    try:
+        batch_id = batch_id_for(bodies)
+        path = f"failed_batches/date={datetime.now(timezone.utc):%Y-%m-%d}/part-{batch_id}.jsonl"
+        lines = [json.dumps({"error": repr(error)[:500], "raw": b}) for b in bodies]
+        BlobWriter(os.environ["AzureWebJobsStorage"], LAKE_CONTAINER).write(path, ("\n".join(lines) + "\n").encode())
+        return path
+    except Exception:  # noqa: BLE001 - nothing else we can do; the error below is still raised
+        logging.exception("Could not park failed batch")
+        return None
+
+
 @app.event_hub_message_trigger(arg_name="events", event_hub_name="%EVENTHUB_NAME%",
                                connection="EVENTHUB_CONNECTION", cardinality="many",
                                consumer_group="%EVENTHUB_CONSUMER_GROUP%")
+@app.retry(strategy="exponential_backoff", max_retry_count=str(MAX_RETRIES),
+           minimum_interval="00:00:02", maximum_interval="00:01:00")
 @app.generic_output_binding(arg_name="signalr", type="signalR", hub_name="stratoflow",
                             connection_string_setting="AzureSignalRConnectionString")
-def stratoflow_stream(events: List[func.EventHubEvent], signalr: func.Out[str]) -> None:
-    """Process one Event Hubs batch. Raising lets the runtime retry from the last checkpoint."""
+def stratoflow_stream(events: List[func.EventHubEvent], signalr: func.Out[str], context: func.Context) -> None:
+    """Process one Event Hubs batch.
+
+    Event Hubs does not redeliver a batch whose function failed: the checkpoint
+    moves on. So a failure is retried here up to MAX_RETRIES times (safe, since
+    the processor is idempotent), and if it still fails the raw batch is parked
+    under failed_batches/ for `pipeline.replay_dlq` before the error is raised.
+    """
     bodies = [e.get_body().decode("utf-8", "replace") for e in events]
-    stats = handle_event_batch(bodies, get_processor())
+    retry = getattr(context, "retry_context", None)
+    attempt = (retry.retry_count if retry else 0) + 1
+    try:
+        stats = handle_event_batch(bodies, get_processor())
+    except Exception as err:
+        logging.exception("Batch of %d events failed on attempt %d of %d", len(bodies), attempt, MAX_RETRIES + 1)
+        if attempt > MAX_RETRIES:
+            parked = park_failed_batch(bodies, err)
+            logging.error("Retries exhausted; raw batch parked at %s", parked)
+        raise
     stats.pop("files", None)
-    signalr.set(json.dumps({"target": "batch", "arguments": [stats]}))
+    try:
+        signalr.set(json.dumps({"target": "batch", "arguments": [stats]}))
+    except Exception:  # noqa: BLE001 - live stats are best effort, the data is already safe
+        logging.warning("Could not publish batch stats to SignalR", exc_info=True)
 
 
 @app.route(route="negotiate", auth_level=func.AuthLevel.ANONYMOUS, methods=["POST"])

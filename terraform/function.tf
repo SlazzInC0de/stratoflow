@@ -14,7 +14,7 @@ resource "azurerm_application_insights" "functions" {
   resource_group_name  = azurerm_resource_group.main.name
   location             = var.location
   application_type     = "web"
-  daily_data_cap_in_gb = 0.1 # keeps logging cost near zero on a student subscription
+  daily_data_cap_in_gb = 0.5 # 0.1 was hit within minutes of a load test and silently dropped every log
   retention_in_days    = 30
 }
 

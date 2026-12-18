@@ -106,8 +106,16 @@ def test_late_and_out_of_order_flags(proc, tmp_path):
 
 def test_late_event_lands_in_its_own_day_partition(proc, tmp_path):
     proc.process_batch([reading(1, minutes=24 * 60).to_json()])
-    res = proc.process_batch([reading(2, device="d2", minutes=0).to_json()])
+    res = proc.process_batch([reading(2, minutes=0).to_json()])  # same device, a day behind
     assert res.late == 1 and "date=2026-01-01" in res.files[0]
+
+
+def test_lateness_is_per_device_so_slow_partitions_are_not_flagged(proc):
+    # a fast partition moves device d1 far ahead; d2 in a slower partition is on time for itself
+    proc.process_batch([reading(i, device="d1", minutes=60 * i).to_json() for i in range(1, 6)])
+    res = proc.process_batch([reading(1, device="d2", minutes=5).to_json(),
+                              reading(2, device="d2", minutes=10).to_json()])
+    assert res.late == 0
 
 
 def test_helpers():
@@ -158,6 +166,54 @@ def test_dlq_replay_recovers_fixable_packets_once(tmp_path):
     assert again["recovered"] == 0 and len(lake_df(tmp_path)) == 2
 
 
+class Ctx:
+    """Stand-in for func.Context with a retry_context."""
+
+    def __init__(self, retry_count, max_retry_count=5):
+        self.retry_context = type("R", (), {"retry_count": retry_count, "max_retry_count": max_retry_count})()
+
+
+class Event:
+    def __init__(self, body):
+        self._b = body.encode()
+
+    def get_body(self):
+        return self._b
+
+
+def test_failing_batch_is_retried_then_parked(tmp_path, monkeypatch):
+    def boom():
+        raise RuntimeError("table throttled")
+
+    monkeypatch.setattr(fa, "get_processor", boom)
+    monkeypatch.setattr(fa, "BlobWriter", lambda conn, container: LocalWriter(tmp_path))
+    monkeypatch.setenv("AzureWebJobsStorage", "UseDevelopmentStorage=true")
+    batch = [Event(reading(1).to_json()), Event(reading(2).to_json())]
+    with pytest.raises(RuntimeError):  # an early attempt: raise so the runtime retries, nothing parked
+        HANDLERS["stratoflow_stream"](batch, None, Ctx(0))
+    assert not (tmp_path / "failed_batches").exists()
+    with pytest.raises(RuntimeError):  # last attempt: park the raw batch, then raise
+        HANDLERS["stratoflow_stream"](batch, None, Ctx(fa.MAX_RETRIES))
+    parked = list((tmp_path / "failed_batches").rglob("*.jsonl"))
+    assert len(parked) == 1 and len(parked[0].read_text().splitlines()) == 2
+
+    # the parked batch is recovered by the normal replay tool
+    out = replay(tmp_path)
+    assert out["recovered"] == 2 and len(lake_df(tmp_path)) == 2
+
+
+def test_signalr_failure_does_not_fail_the_batch(tmp_path, monkeypatch):
+    proc = StreamProcessor(MemoryStore(), LocalWriter(tmp_path))
+    monkeypatch.setattr(fa, "get_processor", lambda: proc)
+
+    class BrokenOut:
+        def set(self, v):
+            raise RuntimeError("SignalR quota exceeded")
+
+    HANDLERS["stratoflow_stream"]([Event(reading(1).to_json())], BrokenOut(), Ctx(0))
+    assert len(lake_df(tmp_path)) == 1
+
+
 def test_event_hub_function_processes_and_publishes_stats(tmp_path, monkeypatch):
     proc = StreamProcessor(MemoryStore(), LocalWriter(tmp_path))
     monkeypatch.setattr(fa, "get_processor", lambda: proc)
@@ -176,7 +232,8 @@ def test_event_hub_function_processes_and_publishes_stats(tmp_path, monkeypatch)
             self.value = v
 
     out = Out()
-    HANDLERS["stratoflow_stream"]([Event(reading(1).to_json()), Event(reading(1).to_json()), Event("x")], out)
+    HANDLERS["stratoflow_stream"]([Event(reading(1).to_json()), Event(reading(1).to_json()), Event("x")], out,
+                                  Ctx(0))
     msg = json.loads(out.value)
     assert msg["target"] == "batch"
     stats = msg["arguments"][0]
@@ -394,11 +451,11 @@ def test_dlq_replay_keeps_files_when_processing_fails(tmp_path, monkeypatch):
 
 def test_dlq_replay_flags_old_rows_late(tmp_path):
     proc = StreamProcessor(MemoryStore(), LocalWriter(tmp_path))
-    fixable = json.dumps({**reading(1, device="d7", minutes=0).to_payload(), "sensor_type": "pm2.5_raw"})
-    proc.process_batch([reading(5, minutes=600).to_json(), fixable])
+    fixable = json.dumps({**reading(1, minutes=0).to_payload(), "sensor_type": "pm2.5_raw"})
+    proc.process_batch([reading(5, minutes=600).to_json(), fixable])  # same device, 10 h apart
     replay(tmp_path, {"pm2.5_raw": "pm25"})
     df = lake_df(tmp_path)
-    assert df.loc[df["device_id"] == "d7", "is_late"].item()
+    assert df.loc[df["seq"] == 1, "is_late"].item()
 
 
 def test_giant_integer_literal_is_dead_lettered():

@@ -41,6 +41,8 @@ def repair(raw: str, sensor_map: dict[str, str]) -> str:
 def replay(lake: str | Path, sensor_map: dict[str, str] | None = None) -> dict:
     lake = Path(lake)
     dlq_files = sorted((lake / "dlq").rglob("*.jsonl")) if (lake / "dlq").exists() else []
+    # batches the Function parked after running out of retries (same line format)
+    dlq_files += sorted((lake / "failed_batches").rglob("*.jsonl")) if (lake / "failed_batches").exists() else []
     if not dlq_files:
         return {"replayed": 0, "recovered": 0, "still_failing": 0}
 
@@ -50,13 +52,18 @@ def replay(lake: str | Path, sensor_map: dict[str, str] | None = None) -> dict:
         t = ds.dataset(readings, format="parquet", partitioning="hive").to_table(
             columns=["device_id", "seq", "batch_id", "event_time"])
         devices, seqs, batches = (t.column(c).to_pylist() for c in ("device_id", "seq", "batch_id"))
+        times = t.column("event_time").to_pylist()
         maxima: dict[str, int] = {}
-        for device, seq, batch in zip(devices, seqs, batches):
+        marks: dict = {}
+        for device, seq, batch, et in zip(devices, seqs, batches, times):
             store.commit([(device, seq)], batch)
             maxima[device] = max(maxima.get(device, 0), seq)
+            if device not in marks or et > marks[device]:
+                marks[device] = et
         store.advance_device_max(maxima)
+        store.advance_device_hw(marks)
         if t.num_rows:
-            store.advance_watermark(max(t.column("event_time").to_pylist()))
+            store.advance_watermark(max(times))
 
     packets = []
     for f in dlq_files:
@@ -64,7 +71,7 @@ def replay(lake: str | Path, sensor_map: dict[str, str] | None = None) -> dict:
 
     res = StreamProcessor(store, LocalWriter(lake)).process_batch(packets)
     for f in dlq_files:  # archive only once the replay is safely written
-        target = lake / "dlq_archive" / f.relative_to(lake / "dlq")
+        target = lake / "dlq_archive" / f.relative_to(lake)
         target.parent.mkdir(parents=True, exist_ok=True)
         f.rename(target)
     return {"replayed": len(packets), "recovered": res.landed, "duplicates_skipped": res.duplicates,
