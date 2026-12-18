@@ -18,7 +18,7 @@ SELECT
     CAST(r.filepath(1) AS DATE) AS event_date,
     r.filepath(2)               AS city
 FROM OPENROWSET(
-    BULK 'https://stratoflowdata.dfs.core.windows.net/lake/readings/date=*/city=*/*.parquet',
+    BULK 'https://stratoflowdata.blob.core.windows.net/lake/readings/date=*/city=*/*.parquet',
     FORMAT = 'PARQUET'
 ) AS r;
 GO
@@ -66,7 +66,7 @@ SELECT
     JSON_VALUE(line, '$.reason') AS reason,
     COUNT(*)                     AS packets
 FROM OPENROWSET(
-    BULK 'https://stratoflowdata.dfs.core.windows.net/lake/dlq/date=*/*.jsonl',
+    BULK 'https://stratoflowdata.blob.core.windows.net/lake/dlq/date=*/*.jsonl',
     FORMAT = 'CSV', FIELDTERMINATOR = '0x0b', FIELDQUOTE = '0x0b'
 ) WITH (line NVARCHAR(MAX)) AS dlq
 GROUP BY JSON_VALUE(line, '$.reason')
