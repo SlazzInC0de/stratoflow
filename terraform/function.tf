@@ -16,6 +16,12 @@ resource "azurerm_application_insights" "functions" {
   application_type     = "web"
   daily_data_cap_in_gb = 0.5 # 0.1 was hit within minutes of a load test and silently dropped every log
   retention_in_days    = 30
+
+  lifecycle {
+    # Azure attaches a Log Analytics workspace to every new Application Insights
+    # resource and refuses to detach it; let it manage that link.
+    ignore_changes = [workspace_id]
+  }
 }
 
 resource "azurerm_linux_function_app" "main" {
