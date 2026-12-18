@@ -1,0 +1,109 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>StratoFlow: live air-quality pipeline</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns=%27http://www.w3.org/2000/svg%27 viewBox=%270 0 16 16%27%3E%3Crect x=%272%27 y=%278%27 width=%273%27 height=%276%27 fill=%27%232e9e48%27/%3E%3Crect x=%276.5%27 y=%274%27 width=%273%27 height=%2710%27 fill=%27%23f08a1c%27/%3E%3Crect x=%2711%27 y=%271%27 width=%273%27 height=%2713%27 fill=%27%23e02b20%27/%3E%3C/svg%3E" />
+  <meta name="description" content="A fleet of virtual air-quality sensors streaming through a fault-tolerant Azure pipeline. Break it with the chaos controls and watch it hold." />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <h1>StratoFlow</h1>
+      <p>Air-quality sensors across India, streamed through Event Hubs into a lake that never double-counts.</p>
+    </div>
+    <div class="mode" role="radiogroup" aria-label="Data source">
+      <button type="button" role="radio" aria-checked="true" data-mode="demo">Demo fleet</button>
+      <button type="button" role="radio" aria-checked="false" data-mode="live">Live Azure</button>
+    </div>
+  </header>
+
+  <main class="console">
+    <section class="map" aria-label="Sensor map">
+      <div id="map3d" class="map-canvas"></div>
+      <div id="labels" class="labels" aria-hidden="true"></div>
+      <div class="legend" aria-label="PM2.5 scale">
+        <span class="legend-title">PM2.5, CPCB scale</span>
+        <ol>
+          <li style="--c:#2e9e48">Good</li>
+          <li style="--c:#8cc63e">Satisfactory</li>
+          <li style="--c:#f2cf1d">Moderate</li>
+          <li style="--c:#f08a1c">Poor</li>
+          <li style="--c:#e02b20">Very poor</li>
+          <li style="--c:#9b1b1f">Severe</li>
+          <li style="--c:#a7b1b6">Offline</li>
+        </ol>
+      </div>
+      <p class="map-hint">Drag to orbit. Click a pillar to open that sensor.</p>
+
+      <aside id="device" class="device" hidden aria-live="polite">
+        <button type="button" class="device-close" aria-label="Close sensor panel">Close</button>
+        <div id="device3d" class="device-canvas"></div>
+        <div class="device-body">
+          <h2 id="device-name">Sensor</h2>
+          <p id="device-meta" class="device-meta"></p>
+          <p class="device-reading"><span id="device-value">0</span><small>µg/m³ PM2.5</small></p>
+          <p id="device-state" class="device-state"></p>
+          <canvas id="spark" width="520" height="120" aria-label="Last 60 PM2.5 readings"></canvas>
+        </div>
+      </aside>
+    </section>
+
+    <section class="pipeline" aria-label="Pipeline">
+      <div class="flow">
+        <canvas id="flow" aria-hidden="true"></canvas>
+        <ol class="stages">
+          <li data-stage="sensors"><h3>Sensors</h3><p><b id="s-sent">0</b> packets sent</p></li>
+          <li data-stage="hub"><h3>Event Hubs</h3><p><b id="s-eps">0</b> packets / s</p></li>
+          <li data-stage="fn"><h3>Function</h3><p>validate, dedup, watermark</p>
+            <p class="drops"><b id="s-dups">0</b> duplicates dropped</p></li>
+          <li data-stage="lake"><h3>Lake</h3><p><b id="s-landed">0</b> rows landed, <b id="s-late">0</b> late</p></li>
+          <li data-stage="dlq"><h3>Dead letters</h3><p><b id="s-dlq">0</b> bad packets kept for replay</p></li>
+        </ol>
+      </div>
+
+      <div class="ledger" aria-live="polite">
+        <h3>Ground truth check</h3>
+        <dl>
+          <div><dt>Unique valid readings sent</dt><dd id="l-truth">0</dd></div>
+          <div><dt>Landed in the lake</dt><dd id="l-landed">0</dd></div>
+          <div><dt>Still in flight (late, reordered, offline)</dt><dd id="l-flight">0</dd></div>
+          <div><dt>Duplicates in the lake</dt><dd id="l-dupes">0</dd></div>
+        </dl>
+        <p id="l-verdict" class="verdict">Waiting for data</p>
+      </div>
+
+      <div class="feed">
+        <h3>Recent incidents</h3>
+        <ol id="feed" aria-live="off"><li class="empty">Quiet so far. Raise a slider or inject a burst.</li></ol>
+      </div>
+    </section>
+
+    <section class="chaos" aria-label="Chaos controls">
+      <h2>Break it</h2>
+      <div class="knobs">
+        <label><span class="knob-head">Fleet size<span class="val"><output id="o-fleet">600</output></span></span><input id="k-fleet" type="range" min="50" max="1500" step="50" value="600" /></label>
+        <label><span class="knob-head">Send rate<span class="val"><output id="o-rate">300</output>/s</span></span><input id="k-rate" type="range" min="20" max="1500" step="20" value="300" /></label>
+        <label><span class="knob-head">Duplicates<span class="val"><output id="o-dup">2</output>%</span></span><input id="k-dup" type="range" min="0" max="30" step="1" value="2" /></label>
+        <label><span class="knob-head">Reordered<span class="val"><output id="o-reorder">5</output>%</span></span><input id="k-reorder" type="range" min="0" max="30" step="1" value="5" /></label>
+        <label><span class="knob-head">Late<span class="val"><output id="o-late">2</output>%</span></span><input id="k-late" type="range" min="0" max="30" step="1" value="2" /></label>
+        <label><span class="knob-head">Malformed<span class="val"><output id="o-bad">1</output>%</span></span><input id="k-bad" type="range" min="0" max="20" step="1" value="1" /></label>
+        <label><span class="knob-head">Dropouts<span class="val"><output id="o-drop">0.2</output>%</span></span><input id="k-drop" type="range" min="0" max="3" step="0.1" value="0.2" /></label>
+      </div>
+      <div class="actions">
+        <button type="button" id="burst" class="burst">Inject a chaos burst</button>
+        <button type="button" id="pause" class="quiet">Pause</button>
+      </div>
+      <form id="live-form" class="live-form" hidden>
+        <label>Function app URL
+          <input id="live-url" type="url" placeholder="https://stratoflow-func.azurewebsites.net" required /></label>
+        <button type="submit">Connect</button>
+        <p id="live-status" class="live-status">Not connected. The map keeps showing the demo fleet; the pipeline numbers come from Azure.</p>
+      </form>
+    </section>
+  </main>
+
+  <script type="module" src="/src/main.js"></script>
+</body>
+</html>
