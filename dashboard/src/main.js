@@ -129,6 +129,12 @@ for (const btn of document.querySelectorAll('[data-mode]')) {
   })
 }
 
+// Prefill the Function URL: ?fn=... wins, then the value baked in at build time.
+{
+  const preset = new URLSearchParams(location.search).get('fn') || import.meta.env.VITE_FUNCTION_URL
+  if (preset) $('#live-url').value = preset
+}
+
 $('#live-form').addEventListener('submit', async (e) => {
   e.preventDefault()
   const status = (msg) => { $('#live-status').textContent = msg }

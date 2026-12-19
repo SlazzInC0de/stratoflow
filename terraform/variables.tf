@@ -49,3 +49,7 @@ variable "function_app_name" {
   description = "Globally unique name; becomes <name>.azurewebsites.net"
   default     = "stratoflow-fn"
 }
+
+variable "dashboard_app_name" {
+  default = "stratoflow-dashboard"
+}

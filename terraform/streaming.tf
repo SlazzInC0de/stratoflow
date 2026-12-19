@@ -53,7 +53,7 @@ resource "azurerm_storage_table" "dedup" {
 # Event Hubs batch, so at ~2 batches/s that lasts a few hours of load testing.
 # Switch signalr_sku to "Standard_S1" for longer runs. The browser's first call
 # goes to the Function App's /api/negotiate, so the Function App needs the same
-# origins in its own CORS list (az functionapp cors add, see the README).
+# origins in its own CORS list; both use local.dashboard_origins (dashboard.tf).
 resource "azurerm_signalr_service" "live" {
   name                = var.signalr_name
   resource_group_name = azurerm_resource_group.main.name
@@ -67,7 +67,7 @@ resource "azurerm_signalr_service" "live" {
   service_mode = "Serverless"
 
   cors {
-    allowed_origins = var.dashboard_origins
+    allowed_origins = local.dashboard_origins
   }
 }
 
