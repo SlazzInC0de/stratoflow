@@ -22,9 +22,9 @@
 
 <br/>
 
-<a href="https://lemon-bush-06c1eae00.4.azurestaticapps.net"><img src="docs/img/dashboard.jpg" alt="StratoFlow dashboard: air-quality sensors on a 3D map of India coloured on the CPCB PM2.5 scale, the pipeline stages with live counts, a ground-truth check and chaos controls" width="100%"/></a>
+<a href="https://lemon-bush-06c1eae00.4.azurestaticapps.net"><img src="docs/img/dashboard.jpg" alt="StratoFlow dashboard: air-quality sensors on a map of India with state borders, coloured on the CPCB PM2.5 bands, the pipeline stages with live counts, a ground-truth check and chaos controls" width="100%"/></a>
 
-<sub>The console: sensors on a 3D map of India (boundaries as recognised by India), packets flowing through the pipeline, a ground-truth check, and sliders to break it.</sub>
+<sub>The console: sensors on a map of India with state borders (boundaries as recognised by India), packets flowing through the pipeline, a ground-truth check that shows its arithmetic, and one-click failure scenarios.</sub>
 
 </div>
 
@@ -44,7 +44,7 @@
 | ⏱️ **Late data handled** | An event-time watermark flags late readings and files them under the day they happened, not the day they arrived. |
 | 🔎 **96% less data scanned** | Date and city partitioning cuts the bytes a dashboard query scans by 96.2% versus flat Parquet (99.9% versus CSV), on 861k real readings. |
 | ♻️ **Replayable dead letters** | Bad packets are kept raw; after a fix, replay recovers what it can without re-landing anything. |
-| 🗺️ **Live 3D console** | A dashboard with the sensor fleet on a 3D map, packets flowing through the pipeline and chaos controls to break it. |
+| 🗺️ **Live console** | A dashboard with the sensor fleet on a map of India, packets flowing through the pipeline, a ground-truth check, and failure scenarios to break it. |
 | 🏗️ **100% IaC** | Storage, Event Hubs, dedup table, SignalR, Synapse and RBAC in Terraform. |
 | ✅ **Tested + CI** | 81 pytest cases, 91% coverage, flake8 and `terraform validate` on every push. |
 
@@ -196,9 +196,9 @@ Tools: `pipeline.reconcile` (lake vs manifest), `pipeline.compact`, `pipeline.re
 
 **[▶ lemon-bush-06c1eae00.4.azurestaticapps.net](https://lemon-bush-06c1eae00.4.azurestaticapps.net)** (Azure Static Web Apps)
 
-`dashboard/` is a Vite + Three.js console: the fleet as pillars on a 3D map of India (boundaries as recognised by India) coloured on the CPCB PM2.5 scale, packets flowing to the lake or dead letters, a ground-truth ledger, an incident feed, and sliders to inject chaos. Click a pillar for a 3D model of that monitor and its recent readings. Demo mode simulates the fleet and pipeline in the browser; live mode reads batch stats from the Function over SignalR. See [`dashboard/README.md`](dashboard/README.md).
+`dashboard/` is a Vite console: the fleet on a fixed SVG map of India (boundaries as recognised by India, state lines from Natural Earth) coloured on the CPCB PM2.5 bands, packets flowing to the lake or dead letters, a ground-truth ledger that shows landed + in flight = sent with a Balanced / Mismatch badge, an incident feed, and sliders plus one-click scenarios (duplicate storm, late and reordered, network dropouts, corrupt payloads) to inject chaos. Hover a sensor for its reading; click it for a Three.js model of that monitor and its recent readings. Demo mode simulates the fleet and pipeline in the browser; live mode reads batch stats from the Function over SignalR, shows a dash instead of 0 until the first batch arrives, and shows the recorded live run while Azure is paused. See [`dashboard/README.md`](dashboard/README.md).
 
-<p align="center"><img src="docs/img/dashboard-sensor.jpg" alt="A sensor panel open over the map: a 3D model of the monitor, its current PM2.5 reading of 148.9 µg/m³ marked very poor, and recent readings" width="80%"/></p>
+<p align="center"><img src="docs/img/dashboard-sensor.jpg" alt="A sensor panel open over the map: a 3D model of the monitor in Kolkata, its current PM2.5 reading of 73.1 µg/m³ marked moderate, and a hover card on a Delhi sensor" width="80%"/></p>
 
 **Try it**
 
@@ -375,7 +375,7 @@ stratoflow/
 ├── schemas/               # Validation schema and sensor ranges
 ├── emulator/              # Device-fleet emulator: replay, chaos, sinks
 ├── pipeline/              # Streaming processor, reconcile, compact, DLQ replay
-├── dashboard/             # 3D live console (Vite + Three.js)
+├── dashboard/             # live console (Vite, SVG map, Three.js sensor model)
 ├── scripts/               # OpenAQ fetch, benchmark, delivery audit check, CSV tools
 ├── tests/                 # Pytest suite
 ├── sql/                   # Synapse analytics queries

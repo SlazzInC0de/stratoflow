@@ -21,21 +21,25 @@
 
   <main class="console">
     <section class="map" aria-label="Sensor map">
-      <div id="map3d" class="map-canvas"></div>
-      <div id="labels" class="labels" aria-hidden="true"></div>
-      <div class="legend" aria-label="PM2.5 scale">
-        <span class="legend-title">PM2.5, CPCB scale</span>
+      <div id="map2d" class="map-canvas"></div>
+      <div id="tip" class="tip" hidden role="status"></div>
+      <div class="legend" aria-label="Map legend">
+        <span class="legend-title">PM2.5 in µg/m³</span>
+        <span class="legend-sub">24-hour bands of India's CPCB AQI; a concentration, not an AQI number</span>
         <ol>
-          <li style="--c:#2e9e48">Good</li>
-          <li style="--c:#8cc63e">Satisfactory</li>
-          <li style="--c:#f2cf1d">Moderate</li>
-          <li style="--c:#f08a1c">Poor</li>
-          <li style="--c:#e02b20">Very poor</li>
-          <li style="--c:#9b1b1f">Severe</li>
-          <li style="--c:#a7b1b6">Offline</li>
+          <li style="--c:#2e9e48">Good <span>0–30</span></li>
+          <li style="--c:#8cc63e">Satisfactory <span>31–60</span></li>
+          <li style="--c:#f2cf1d">Moderate <span>61–90</span></li>
+          <li style="--c:#f08a1c">Poor <span>91–120</span></li>
+          <li style="--c:#e02b20">Very poor <span>121–250</span></li>
+          <li style="--c:#9b1b1f">Severe <span>250+</span></li>
+        </ol>
+        <span class="legend-title link-title">Sensor link</span>
+        <ol class="link">
+          <li class="offline">Offline, buffering readings</li>
         </ol>
       </div>
-      <p class="map-hint">Boundaries as recognised by India. Drag to orbit, click a pillar to open that sensor.</p>
+      <p class="map-hint">Borders as recognised by India; state lines from Natural Earth. Hover a dot for its reading, click to open the sensor.</p>
       <label class="picker">Open a sensor
         <select id="sensor-pick"><option value="">Choose a sensor</option></select>
       </label>
@@ -54,6 +58,7 @@
     </section>
 
     <section class="pipeline" aria-label="Pipeline">
+      <p id="source" class="source" data-kind="sim">Source: in-browser simulation of the pipeline</p>
       <div class="flow">
         <canvas id="flow" aria-hidden="true"></canvas>
         <ol class="stages">
@@ -74,6 +79,7 @@
           <div><dt>Still in flight (late, reordered, offline)</dt><dd id="l-flight">0</dd></div>
           <div><dt>Duplicates in the lake</dt><dd id="l-dupes">0</dd></div>
         </dl>
+        <p class="equation" aria-live="off"><span id="l-eq">Landed + in flight = sent</span><b id="l-badge" class="badge" data-ok="neutral">Waiting</b></p>
         <p id="l-verdict" class="verdict">Waiting for data</p>
       </div>
 
@@ -84,7 +90,17 @@
     </section>
 
     <section class="chaos" aria-label="Chaos controls">
-      <h2>Break it</h2>
+      <div class="chaos-head">
+        <h2>Break it</h2>
+        <div class="presets" role="group" aria-label="Scenarios">
+          <button type="button" data-preset="normal" aria-pressed="true">Normal</button>
+          <button type="button" data-preset="dupes">Duplicate storm</button>
+          <button type="button" data-preset="late">Late and reordered</button>
+          <button type="button" data-preset="network">Network dropouts</button>
+          <button type="button" data-preset="bad">Corrupt payloads</button>
+          <button type="button" data-preset="all">Everything at once</button>
+        </div>
+      </div>
       <div class="knobs">
         <label><span class="knob-head">Fleet size<span class="val"><output id="o-fleet">600</output></span></span><input id="k-fleet" type="range" min="50" max="1500" step="50" value="600" /></label>
         <label><span class="knob-head">Send rate<span class="val"><output id="o-rate">300</output>/s</span></span><input id="k-rate" type="range" min="20" max="1500" step="20" value="300" /></label>
@@ -98,11 +114,22 @@
         <button type="button" id="burst" class="burst">Inject a chaos burst</button>
         <button type="button" id="pause" class="quiet">Pause</button>
       </div>
+      <section id="recorded" class="recorded" hidden aria-label="Recorded live run">
+        <h3>Azure is paused to save credits</h3>
+        <p>Event Hubs and the Function app are switched off between demos, so Connect will not find them. This is the last recorded live run (December 2026), checked against the emulator's manifest and per-delivery audit records:</p>
+        <dl>
+          <div><dt>Packets sent (incl. 377 duplicates)</dt><dd>20,377</dd></div>
+          <div><dt>Valid readings landed / expected</dt><dd>19,639 / 19,639</dd></div>
+          <div><dt>Duplicate rows in the lake</dt><dd>0</dd></div>
+          <div><dt>Dead-lettered / expected</dt><dd>363 / 363</dd></div>
+          <div><dt>Event Hubs deliveries never processed</dt><dd>0 of 255</dd></div>
+        </dl>
+      </section>
       <form id="live-form" class="live-form" hidden>
         <label>Function app URL
           <input id="live-url" type="url" placeholder="https://stratoflow-func.azurewebsites.net" required /></label>
         <button type="submit">Connect</button>
-        <p id="live-status" class="live-status">Not connected. The map keeps showing the demo fleet; the pipeline numbers come from Azure.</p>
+        <p id="live-status" class="live-status" data-state="idle">Not connected. Pipeline numbers show a dash until Azure sends its first batch; the map keeps showing the demo fleet.</p>
       </form>
     </section>
   </main>

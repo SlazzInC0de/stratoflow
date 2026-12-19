@@ -1,7 +1,7 @@
 import '@fontsource-variable/archivo/standard.css'
 import './style.css'
 import { Simulation } from './sim.js'
-import { SensorMap } from './map3d.js'
+import { SensorMap } from './map2d.js'
 import { FlowView } from './flow.js'
 import { DevicePanel } from './device.js'
 
@@ -11,7 +11,7 @@ const fmt = new Intl.NumberFormat('en-IN')
 const sim = new Simulation()
 const device = new DevicePanel($('#device'), sim)
 const picker = $('#sensor-pick')
-const map = new SensorMap($('#map3d'), $('#labels'), sim, {
+const map = new SensorMap($('#map2d'), $('#tip'), sim, {
   onPick: (i) => { device.open(i); picker.value = String(i) },
 })
 device.onClose = () => { map.selected = null; picker.value = '' }
@@ -40,7 +40,7 @@ const flow = new FlowView($('#flow'), $('.stages'))
 
 let mode = 'demo'
 let connection = null
-const live = { received: 0, landed: 0, duplicates: 0, dlq: 0, late: 0, batches: 0, eps: 0, window: [] }
+const live = { received: 0, landed: 0, duplicates: 0, dlq: 0, late: 0, batches: 0, eps: 0, window: [], lastAt: null }
 
 async function disconnect() {
   const c = connection
@@ -96,6 +96,37 @@ for (const [name, apply] of Object.entries(knobs)) {
   sync()
 }
 
+// one-click scenarios: each sets the sliders, so the numbers they produce are the same as dragging them
+const PRESETS = {
+  normal: { name: 'Normal', dup: 2, reorder: 5, late: 2, bad: 1, drop: 0.2 },
+  dupes: { name: 'Duplicate storm', dup: 25, reorder: 5, late: 2, bad: 1, drop: 0.2 },
+  late: { name: 'Late and reordered', dup: 2, reorder: 25, late: 20, bad: 1, drop: 0.2 },
+  network: { name: 'Network dropouts', dup: 2, reorder: 5, late: 2, bad: 1, drop: 2.5 },
+  bad: { name: 'Corrupt payloads', dup: 2, reorder: 5, late: 2, bad: 15, drop: 0.2 },
+  all: { name: 'Everything at once', dup: 25, reorder: 25, late: 20, bad: 15, drop: 2.5 },
+}
+const presetBtns = document.querySelectorAll('[data-preset]')
+let applyingPreset = false
+for (const btn of presetBtns) {
+  btn.addEventListener('click', () => {
+    const p = PRESETS[btn.dataset.preset]
+    applyingPreset = true
+    for (const k of ['dup', 'reorder', 'late', 'bad', 'drop']) {
+      const input = $(`#k-${k}`)
+      input.value = String(p[k])
+      input.dispatchEvent(new Event('input'))
+    }
+    applyingPreset = false
+    for (const b of presetBtns) b.setAttribute('aria-pressed', String(b === btn))
+    incident(`Scenario: ${p.name}. Duplicates ${p.dup}%, reordered ${p.reorder}%, late ${p.late}%, malformed ${p.bad}%, dropouts ${p.drop}%.`, btn.dataset.preset === 'normal' ? '' : 'burst')
+  })
+}
+for (const k of ['dup', 'reorder', 'late', 'bad', 'drop']) {
+  $(`#k-${k}`).addEventListener('input', () => {
+    if (!applyingPreset) for (const b of presetBtns) b.setAttribute('aria-pressed', 'false')
+  })
+}
+
 const burstBtn = $('#burst')
 burstBtn.addEventListener('click', () => {
   sim.burst()
@@ -120,6 +151,8 @@ for (const btn of document.querySelectorAll('[data-mode]')) {
     for (const b of document.querySelectorAll('[data-mode]')) b.setAttribute('aria-checked', String(b === btn))
     document.body.dataset.mode = mode
     $('#live-form').hidden = mode !== 'live'
+    $('#recorded').hidden = mode !== 'live' || live.batches > 0
+    for (const b of presetBtns) b.disabled = mode === 'live'
     $('.knobs').inert = mode === 'live'
     burstBtn.hidden = mode === 'live'
     if (mode === 'demo' && connection) {
@@ -137,9 +170,13 @@ for (const btn of document.querySelectorAll('[data-mode]')) {
 
 $('#live-form').addEventListener('submit', async (e) => {
   e.preventDefault()
-  const status = (msg) => { $('#live-status').textContent = msg }
+  const status = (msg, state) => {
+    const el = $('#live-status')
+    el.textContent = msg
+    el.dataset.state = state || (msg.startsWith('Connected') ? 'ok' : msg.startsWith('Reconnecting') || msg.startsWith('Connecting') ? 'busy' : msg.startsWith('Disconnected') ? 'idle' : 'error')
+  }
   await disconnect() // one connection at a time, or every batch would be counted twice
-  Object.assign(live, { received: 0, landed: 0, duplicates: 0, dlq: 0, late: 0, batches: 0, eps: 0, window: [] })
+  Object.assign(live, { received: 0, landed: 0, duplicates: 0, dlq: 0, late: 0, batches: 0, eps: 0, window: [], lastAt: null })
   status('Connecting.')
   try {
     const { connectLive } = await import('./live.js')
@@ -148,12 +185,14 @@ $('#live-form').addEventListener('submit', async (e) => {
       for (const k of ['received', 'landed', 'duplicates', 'late']) live[k] += stats[k] || 0
       live.dlq += stats.dead_lettered || 0
       live.batches += 1
+      live.lastAt = new Date()
+      $('#recorded').hidden = true
       live.window.push([performance.now(), stats.received || 0])
       const kinds = [['ok', stats.landed - (stats.late || 0)], ['late', stats.late], ['dup', stats.duplicates], ['bad', stats.dead_lettered]]
       for (const [kind, n] of kinds) for (let i = 0; i < Math.min(n || 0, 40); i++) setTimeout(() => flow.spawn(kind, 0), i * 25)
     }, status)
   } catch (err) {
-    status(`Could not connect: ${err.message}. Check the URL and that the Function app's CORS allows this page.`)
+    status(`Could not reach Azure (${err.message}). The Function app is probably paused to save credits; the recorded run above shows what it does when it is on.`, 'error')
   }
 })
 
@@ -179,14 +218,35 @@ function frame(now) {
   uiTimer += dt
   if (uiTimer > 0.15) {
     uiTimer = 0
+    // live numbers are a dash until Azure has sent a batch: no data is not the same as zero
+    const noData = mode === 'live' && live.batches === 0
     const s = mode === 'live'
       ? { sent: live.received, eps: liveRate(now), duplicates: live.duplicates, landed: live.landed, late: live.late, dlq: live.dlq }
       : { sent: sim.truth.sent, eps: sim.stats.eps, duplicates: sim.stats.duplicates, landed: sim.stats.landed, late: sim.stats.late, dlq: sim.stats.dlq }
-    set('#s-sent', s.sent); set('#s-eps', s.eps); set('#s-dups', s.duplicates)
-    set('#s-landed', s.landed); set('#s-late', s.late); set('#s-dlq', s.dlq)
+    for (const [id, v] of [['#s-sent', s.sent], ['#s-eps', s.eps], ['#s-dups', s.duplicates], ['#s-landed', s.landed], ['#s-late', s.late], ['#s-dlq', s.dlq]]) {
+      if (noData) { const el = $(id); if (el.textContent !== '—') el.textContent = '—' } else set(id, v)
+    }
+    const source = $('#source')
+    const srcText = mode === 'demo'
+      ? (sim.paused ? 'Source: in-browser simulation, paused' : 'Source: in-browser simulation of the pipeline')
+      : live.lastAt
+        ? `Source: Azure, last batch at ${live.lastAt.toLocaleTimeString('en-IN')}`
+        : connection ? 'Source: Azure, connected, waiting for the first batch' : 'Source: Azure, not connected'
+    if (source.textContent !== srcText) source.textContent = srcText
+    source.dataset.kind = mode === 'demo' ? 'sim' : live.lastAt ? 'live' : 'none'
 
     const l = sim.ledger()
     set('#l-truth', l.truth); set('#l-landed', l.landed); set('#l-flight', l.flight); set('#l-dupes', l.dupes)
+    const eq = $('#l-eq')
+    const badge = $('#l-badge')
+    const eqText = mode === 'live'
+      ? 'Checked offline against the manifest'
+      : `${fmt.format(l.landed)} landed + ${fmt.format(l.flight)} in flight ${l.landed + l.flight === l.truth ? '=' : '≠'} ${fmt.format(l.truth)} sent`
+    if (eq.textContent !== eqText) eq.textContent = eqText
+    const ok = mode === 'live' ? 'neutral' : l.truth === 0 ? 'neutral' : String(l.balanced)
+    const badgeText = ok === 'neutral' ? (mode === 'live' ? 'Not live' : 'Waiting') : ok === 'true' ? 'Balanced' : 'Mismatch'
+    if (badge.textContent !== badgeText) badge.textContent = badgeText
+    badge.dataset.ok = ok
     const verdict = $('#l-verdict')
     const text = mode === 'live'
       ? 'Live mode: run pipeline.reconcile against the emulator manifest for the ground-truth check.'

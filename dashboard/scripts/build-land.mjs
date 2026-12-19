@@ -6,46 +6,12 @@
 //   node scripts/build-land.mjs ne_10m_admin_0_countries_ind.geojson
 import { readFileSync, writeFileSync } from 'node:fs'
 import { BOX, clipRing } from '../src/geo.js'
+import { simplify } from './simplify.mjs'
 
 const src = process.argv[2]
 if (!src) {
   console.error('usage: node scripts/build-land.mjs <ne_10m_admin_0_countries_ind.geojson>')
   process.exit(1)
-}
-const TOL = 0.025 // degrees, Douglas-Peucker tolerance
-
-function simplify(pts, tol = TOL) {
-  if (pts.length < 4) return pts
-  const [fx, fy] = pts[0]
-  const [lx, ly] = pts[pts.length - 1]
-  if (fx === lx && fy === ly) { // closed ring: split so the chord is not zero length
-    const mid = pts.length >> 1
-    return [...simplifyOpen(pts.slice(0, mid + 1), tol).slice(0, -1), ...simplifyOpen(pts.slice(mid), tol)]
-  }
-  return simplifyOpen(pts, tol)
-}
-
-function simplifyOpen(pts, tol) {
-  if (pts.length < 3) return pts
-  const keep = new Uint8Array(pts.length)
-  keep[0] = keep[pts.length - 1] = 1
-  const stack = [[0, pts.length - 1]]
-  while (stack.length) {
-    const [a, b] = stack.pop()
-    const [x1, y1] = pts[a]
-    const [x2, y2] = pts[b]
-    const dx = x2 - x1
-    const dy = y2 - y1
-    const len = Math.hypot(dx, dy) || 1e-12
-    let max = 0
-    let idx = -1
-    for (let i = a + 1; i < b; i++) {
-      const d = Math.abs(dy * pts[i][0] - dx * pts[i][1] + x2 * y1 - y2 * x1) / len
-      if (d > max) { max = d; idx = i }
-    }
-    if (max > tol && idx > 0) { keep[idx] = 1; stack.push([a, idx], [idx, b]) }
-  }
-  return pts.filter((_, i) => keep[i])
 }
 
 const inBox = ([x, y]) => x >= BOX.w - 1 && x <= BOX.e + 1 && y >= BOX.s - 1 && y <= BOX.n + 1
