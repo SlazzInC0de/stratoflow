@@ -11,9 +11,20 @@
 ![Azure Functions](https://img.shields.io/badge/Azure_Functions-0f172a?logo=azurefunctions&logoColor=0062AD)
 ![Terraform](https://img.shields.io/badge/Terraform-0f172a?logo=terraform&logoColor=844FBA)
 ![Synapse](https://img.shields.io/badge/Synapse_Serverless_SQL-0f172a?logo=microsoftazure&logoColor=0078D4)
-![Coverage](https://img.shields.io/badge/coverage-92%25-22c55e)
+![Tests](https://img.shields.io/badge/tests-81_passing-22c55e)
+![Coverage](https://img.shields.io/badge/coverage-91%25-22c55e)
 ![Event Hubs](https://img.shields.io/badge/Event_Hubs-0f172a?logo=microsoftazure&logoColor=0078D4)
 ![License](https://img.shields.io/badge/License-MIT-22d3ee)
+
+<br/>
+
+[**▶ Open the live dashboard**](https://lemon-bush-06c1eae00.4.azurestaticapps.net) &nbsp;·&nbsp; [Live Azure results](#live-run-on-azure) &nbsp;·&nbsp; [Design decisions](#-design-decisions)
+
+<br/>
+
+<a href="https://lemon-bush-06c1eae00.4.azurestaticapps.net"><img src="docs/img/dashboard.jpg" alt="StratoFlow dashboard: air-quality sensors on a 3D map of India coloured on the CPCB PM2.5 scale, the pipeline stages with live counts, a ground-truth check and chaos controls" width="100%"/></a>
+
+<sub>The console: sensors on a 3D map of India (boundaries as recognised by India), packets flowing through the pipeline, a ground-truth check, and sliders to break it.</sub>
 
 </div>
 
@@ -28,15 +39,18 @@
 | | |
 |---|---|
 | 🛰️ **Real data, real faults** | An emulator replays OpenAQ air-quality data from thousands of virtual sensors and injects duplicates, reordering, late packets, corrupt payloads and dropouts. |
+| ☁️ **Proven live on Azure** | 20,000 readings through Event Hubs and a Consumption-plan Function: 19,639 of 19,639 valid readings landed, 0 duplicates, 363 of 363 bad packets dead-lettered, and no Event Hubs sequence number skipped. Three production-only bugs were found and fixed on the way. |
 | 🎯 **No loss, no double counting** | On 14 days of real CPCB data replayed through chaos and forced batch retries, 851,374 of 851,374 valid readings landed, 0 duplicates, all 9,768 bad packets dead-lettered (including 1,126 real sensor faults), checked against the emulator's ground-truth manifest (local run; see the caveats under Design decisions). |
 | ⏱️ **Late data handled** | An event-time watermark flags late readings and files them under the day they happened, not the day they arrived. |
 | 🔎 **96% less data scanned** | Date and city partitioning cuts the bytes a dashboard query scans by 96.2% versus flat Parquet (99.9% versus CSV), on 861k real readings. |
 | ♻️ **Replayable dead letters** | Bad packets are kept raw; after a fix, replay recovers what it can without re-landing anything. |
 | 🗺️ **Live 3D console** | A dashboard with the sensor fleet on a 3D map, packets flowing through the pipeline and chaos controls to break it. |
 | 🏗️ **100% IaC** | Storage, Event Hubs, dedup table, SignalR, Synapse and RBAC in Terraform. |
-| ✅ **Tested + CI** | 72 pytest cases, 92% coverage, flake8 and `terraform validate` on every push. |
+| ✅ **Tested + CI** | 81 pytest cases, 91% coverage, flake8 and `terraform validate` on every push. |
 
 ## 🏛️ Architecture
+
+The original batch path, still running: CSV uploads validated row by row into Parquet. The streaming path is in [Streaming pipeline](#-streaming-pipeline).
 
 ```mermaid
 flowchart LR
@@ -121,6 +135,7 @@ Each Event Hubs batch goes through `pipeline/processor.py`:
 3. **Watermark** on event time: readings behind the high-water mark minus the allowed lateness are flagged late but still landed, in their real day's partition.
 4. **Write** Parquet partitioned by date and city with a deterministic file name per batch, so a retry overwrites instead of duplicating.
 5. **Commit** dedup keys and the watermark only after the data is written.
+6. **Trim** if another worker won the race: when Event Hubs moves a partition between instances, two batches can hold the same events. Whoever lost a key removes those rows from its own files.
 
 ### Results on real data
 
@@ -155,6 +170,8 @@ Same pipeline deployed: emulator → Event Hubs (4 partitions) → Python Functi
 | Dead-lettered / expected | **363 / 363** |
 | Event Hubs sequence numbers never delivered to the Function | **0** (255 deliveries, 4 partitions) |
 
+<p align="center"><img src="docs/img/live-runs.png" alt="Bar chart of three live runs. Run 1: 16,248 landed, 3,391 lost. Run 2: 19,639 landed plus 147 landed twice. Run 3: 19,639 of 19,639 with 0 duplicates and 363 of 363 dead letters." width="100%"/></p>
+
 Getting there took three live runs that unit tests could not have caught; each is now a regression test:
 
 1. **3,500 events silently lost.** The trigger had no `dataType`, so the Functions host parsed every body as JSON before our code ran. One corrupt packet failed the whole batch of 100, all retries failed the same way, and Event Hubs moved on. Found by auditing every delivery's partition and sequence range: 35 holes of exactly 100, matching "failed after 5 retries" in App Insights and zero `invalid_json` rows in the dead-letter store. Fix: receive raw bytes.
@@ -162,6 +179,8 @@ Getting there took three live runs that unit tests could not have caught; each i
 3. **Logs that never arrived.** The Azure SDK logged every HTTP call at INFO (~150 per batch) and filled the Application Insights daily cap, hiding the errors above. Fix: SDK logs at WARNING.
 
 **Partitioning benchmark** (`scripts/benchmark_partitioning.py --data "data/openaq/*.csv" --replicas 20 --city Delhi`; query: hourly PM2.5 for Delhi on 7 Nov 2025; bytes from Parquet column-chunk metadata, which is what Synapse Serverless bills on; all three layouts return identical answers):
+
+<p align="center"><img src="docs/img/partitioning.png" alt="Bytes scanned by one query on a log scale: CSV 111.2 MB, flat Parquet 1.92 MB, partitioned Parquet 73.1 KB" width="100%"/></p>
 
 | Layout | Bytes scanned | vs CSV |
 |---|---:|---:|
@@ -175,7 +194,18 @@ Tools: `pipeline.reconcile` (lake vs manifest), `pipeline.compact`, `pipeline.re
 
 ## 🗺️ Dashboard
 
+**[▶ lemon-bush-06c1eae00.4.azurestaticapps.net](https://lemon-bush-06c1eae00.4.azurestaticapps.net)** (Azure Static Web Apps)
+
 `dashboard/` is a Vite + Three.js console: the fleet as pillars on a 3D map of India (boundaries as recognised by India) coloured on the CPCB PM2.5 scale, packets flowing to the lake or dead letters, a ground-truth ledger, an incident feed, and sliders to inject chaos. Click a pillar for a 3D model of that monitor and its recent readings. Demo mode simulates the fleet and pipeline in the browser; live mode reads batch stats from the Function over SignalR. See [`dashboard/README.md`](dashboard/README.md).
+
+<p align="center"><img src="docs/img/dashboard-sensor.jpg" alt="A sensor panel open over the map: a 3D model of the monitor, its current PM2.5 reading of 148.9 µg/m³ marked very poor, and recent readings" width="80%"/></p>
+
+**Try it**
+
+1. **Demo fleet** runs entirely in the browser: 600 simulated sensors, the full pipeline and its ground-truth check.
+2. Raise a slider or press **Inject a chaos burst**. Duplicates are dropped, corrupt packets go to dead letters, and the check stays balanced.
+3. Pick a sensor or click a pillar to open the monitor and its readings.
+4. **Live Azure** connects over SignalR to the deployed Function and shows real batch counts while the emulator streams. It needs the Azure resources running.
 
 ## 🛰️ Device-fleet emulator
 
@@ -332,7 +362,8 @@ Consumption-tier Functions (1M free executions/month), Blob Storage and pay-per-
 - [x] Event Hubs ingestion with dedup and late-data handling
 - [x] Partition Parquet by date and city, with compaction
 - [x] Dead-letter store with replay
-- [x] Dashboard with live batch stats
+- [x] Dashboard with live batch stats, hosted on Azure Static Web Apps
+- [x] Live end-to-end run on Azure reconciled against ground truth, with per-delivery audits
 - [ ] Schema evolution for new sensor types
 - [ ] OIDC-based `terraform apply` in CI
 
@@ -340,16 +371,17 @@ Consumption-tier Functions (1M free executions/month), Blob Storage and pay-per-
 
 ```text
 stratoflow/
-├── function_app.py        # Azure Function: blob trigger -> validate -> Parquet
+├── function_app.py        # Azure Functions: CSV blob trigger, Event Hubs stream, SignalR negotiate
 ├── schemas/               # Validation schema and sensor ranges
 ├── emulator/              # Device-fleet emulator: replay, chaos, sinks
 ├── pipeline/              # Streaming processor, reconcile, compact, DLQ replay
 ├── dashboard/             # 3D live console (Vite + Three.js)
-├── scripts/               # Data fetch/generation, split, Parquet conversion
+├── scripts/               # OpenAQ fetch, benchmark, delivery audit check, CSV tools
 ├── tests/                 # Pytest suite
 ├── sql/                   # Synapse analytics queries
-├── terraform/             # IaC: storage, Synapse, IAM
+├── terraform/             # IaC: storage, Event Hubs, Function, SignalR, Static Web App, Synapse, IAM
 ├── data/                  # Sample dataset and outputs
+├── docs/img/              # README screenshots and charts
 └── .github/workflows/     # CI pipeline
 ```
 
