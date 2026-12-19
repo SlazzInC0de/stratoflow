@@ -143,6 +143,24 @@ Each Event Hubs batch goes through `pipeline/processor.py`:
 
 The 22-packet gap between duplicates sent (17,149) and duplicates dropped (17,127) is the retransmitted copies of faulty readings, which go to the dead-letter store instead; the manifest accounts for every one.
 
+### Live run on Azure
+
+Same pipeline deployed: emulator → Event Hubs (4 partitions) → Python Function on a Consumption plan → Table Storage dedup → Parquet on Blob. 20,000 real readings with 2% duplicates, 2% late packets and 1% corrupt payloads, checked by `pipeline.reconcile` against the emulator's manifest and by `scripts/check_deliveries.py` against per-delivery audit records:
+
+| Check | Result |
+|---|---:|
+| Packets sent (incl. 377 duplicates) | 20,377 |
+| Valid unique readings landed / expected | **19,639 / 19,639** |
+| Duplicate rows in the lake | **0** |
+| Dead-lettered / expected | **363 / 363** |
+| Event Hubs sequence numbers never delivered to the Function | **0** (255 deliveries, 4 partitions) |
+
+Getting there took three live runs that unit tests could not have caught; each is now a regression test:
+
+1. **3,500 events silently lost.** The trigger had no `dataType`, so the Functions host parsed every body as JSON before our code ran. One corrupt packet failed the whole batch of 100, all retries failed the same way, and Event Hubs moved on. Found by auditing every delivery's partition and sequence range: 35 holes of exactly 100, matching "failed after 5 retries" in App Insights and zero `invalid_json` rows in the dead-letter store. Fix: receive raw bytes.
+2. **147 rows landed twice.** When Event Hubs moved a partition between instances, both processed overlapping events with different batch boundaries, and both passed dedup before either committed. Fix: after the insert-only commit, a batch removes from its own files the rows another batch owns.
+3. **Logs that never arrived.** The Azure SDK logged every HTTP call at INFO (~150 per batch) and filled the Application Insights daily cap, hiding the errors above. Fix: SDK logs at WARNING.
+
 **Partitioning benchmark** (`scripts/benchmark_partitioning.py --data "data/openaq/*.csv" --replicas 20 --city Delhi`; query: hourly PM2.5 for Delhi on 7 Nov 2025; bytes from Parquet column-chunk metadata, which is what Synapse Serverless bills on; all three layouts return identical answers):
 
 | Layout | Bytes scanned | vs CSV |
@@ -276,6 +294,8 @@ Event Hubs bills by the hour even when idle. To stop it after a test run, `terra
 | **Parquet + Synapse Serverless** | Columnar, queryable in place, billed per TB scanned | Not a real-time store; queries take seconds, not milliseconds |
 | **Dedup key `(device_id, seq)` owned by a batch, per-batch context** | Retries are the normal failure mode of Event Hubs triggers; a batch keeps its own keys and the state it started from, so a retry rewrites identical rows rather than dropping or re-flagging them. Watermark and device maxima only move forward (ETag-guarded), so concurrent partitions cannot drag them back | A crash between writing files and committing keys, followed by a redelivery with *different* batch boundaries, could land a row twice; `dbo.readings_dedup_audit` and `pipeline.reconcile` catch it |
 | **Retry, then park** | An Event Hubs trigger does not redeliver a batch whose function failed; its checkpoint moves on. The first live run lost 30 of ~230 batches that way with no visible error. Now each batch is retried 5 times with exponential backoff (safe because processing is idempotent), and a batch that still fails is written raw to `failed_batches/` for `pipeline.replay_dlq` | A poison batch costs about a minute of retries before it is parked |
+| **Claim, then trim** | A partition moving between instances makes two workers process the same events concurrently. After committing its keys, a batch re-reads who owns them and rewrites its own per-batch files without the rows it lost; dead letters are claimed by Event Hubs partition and sequence number | Costs one extra dedup read per batch, and a second write only when a race actually happened |
+| **Raw bytes from Event Hubs, audit every delivery** | The host's JSON conversion threw on one corrupt packet and dropped its whole batch before our code ran. Each delivery now writes its partition and sequence range to `audit/`, so `scripts/check_deliveries.py` can prove nothing was skipped | One tiny blob per delivery |
 | **Lateness per device, not one global watermark** | Event Hubs partitions are consumed at different speeds; with a global watermark a fast partition made 59% of readings in slower ones look late | Cross-device skew is not flagged, only a device's own delayed readings |
 | **Land late data, flag it** | A reading from a sensor that was offline for an hour is still a true reading | Partitions are never truly closed; compaction folds in late files on its next run |
 | **One small file per batch, then compaction** | Small deterministic files make retries safe | Query engines hate small files, so `pipeline.compact` merges partitions once they are older than Event Hubs retention (no redelivery possible), writing the merged file before deleting parts. It runs on a local copy of the lake for now |
