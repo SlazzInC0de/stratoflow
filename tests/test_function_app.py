@@ -114,8 +114,8 @@ def test_event_hub_trigger_receives_raw_bytes():
     """A batch holding one truncated JSON packet must reach our code (and be dead-lettered there),
     not fail inside the host's JSON conversion."""
     import azure.functions as func
-    import function_app as fa
+    from tests.conftest import FUNCTIONS
 
-    fn = next(f for f in fa.app.get_functions() if f.get_function_name() == "stratoflow_stream")
+    fn = FUNCTIONS["stratoflow_stream"]
     trigger = next(b for b in fn.get_bindings() if b.type == "eventHubTrigger")
     assert trigger.get_dict_repr()["dataType"] == func.DataType.BINARY
