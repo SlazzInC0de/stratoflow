@@ -148,7 +148,10 @@ def record_delivery(info: dict, attempt: int) -> None:
 
 @app.event_hub_message_trigger(arg_name="events", event_hub_name="%EVENTHUB_NAME%",
                                connection="EVENTHUB_CONNECTION", cardinality="many",
-                               consumer_group="%EVENTHUB_CONSUMER_GROUP%")
+                               consumer_group="%EVENTHUB_CONSUMER_GROUP%",
+                               # Raw bytes: without this the host tries to parse each body as JSON,
+                               # and one truncated packet fails the whole batch before our code runs.
+                               data_type=func.DataType.BINARY)
 @app.retry(strategy="exponential_backoff", max_retry_count=str(MAX_RETRIES),
            minimum_interval="00:00:02", maximum_interval="00:01:00")
 @app.generic_output_binding(arg_name="signalr", type="signalR", hub_name="stratoflow",
