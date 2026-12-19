@@ -108,3 +108,14 @@ def test_check_deliveries_finds_holes(tmp_path, capsys):
     main(str(tmp_path))
     out = capsys.readouterr().out
     assert "never delivered: 100" in out
+
+
+def test_event_hub_trigger_receives_raw_bytes():
+    """A batch holding one truncated JSON packet must reach our code (and be dead-lettered there),
+    not fail inside the host's JSON conversion."""
+    import azure.functions as func
+    from tests.conftest import FUNCTIONS
+
+    fn = FUNCTIONS["stratoflow_stream"]
+    trigger = next(b for b in fn.get_bindings() if b.type == "eventHubTrigger")
+    assert trigger.get_dict_repr()["dataType"] == func.DataType.BINARY
