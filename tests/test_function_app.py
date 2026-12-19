@@ -83,3 +83,28 @@ def test_storage_failure_is_raised_so_the_runtime_retries(storage):
     storage.fail = True
     with pytest.raises(ConnectionError):
         run(FakeBlob("raw-uploads/batch.csv", CSV))
+
+
+def test_describe_events_reads_partition_and_sequence_range():
+    import azure.functions as func
+    from function_app import describe_events
+
+    import json
+    from azure.functions.meta import Datum
+
+    meta = {"PartitionContext": Datum(type="json", value=json.dumps({"PartitionId": "2"}))}
+    events = [func.EventHubEvent(body=b"{}", sequence_number=n, trigger_metadata=meta) for n in (41, 40, 42)]
+    info = describe_events(events)
+    assert info == {"partition": "2", "first_seq": 40, "last_seq": 42, "count": 3}
+
+
+def test_check_deliveries_finds_holes(tmp_path, capsys):
+    import json
+    from scripts.check_deliveries import main
+
+    for i, (lo, hi) in enumerate([(0, 99), (200, 299)]):
+        (tmp_path / f"d{i}.json").write_text(json.dumps(
+            {"partition": "0", "first_seq": lo, "last_seq": hi, "attempt": 1}))
+    main(str(tmp_path))
+    out = capsys.readouterr().out
+    assert "never delivered: 100" in out

@@ -2,9 +2,11 @@
   "version": "2.0",
   "logging": {
     "logLevel": {
-      "default": "Information",
+      "default": "Warning",
       "Function": "Information",
-      "Host.Results": "Information"
+      "Host.Results": "Information",
+      "Host.Triggers.EventHubs": "Information",
+      "Azure.Messaging.EventHubs": "Warning"
     },
     "applicationInsights": {
       "samplingSettings": {
@@ -22,5 +24,6 @@
       "maxEventBatchSize": 100,
       "batchCheckpointFrequency": 1
     }
-  }
+  },
+  "functionTimeout": "00:10:00"
 }

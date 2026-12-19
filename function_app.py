@@ -71,6 +71,12 @@ from pipeline.state import TableStore  # noqa: E402
 from pipeline.writers import BlobWriter  # noqa: E402
 
 LAKE_CONTAINER = os.environ.get("LAKE_CONTAINER", "lake")
+
+# The Azure SDK logs every HTTP request at INFO. With ~150 Table calls per batch that
+# filled the Application Insights daily cap and hid every log we actually needed.
+for _name in ("azure", "azure.core.pipeline.policies.http_logging_policy", "urllib3"):
+    logging.getLogger(_name).setLevel(logging.WARNING)
+
 _processor: StreamProcessor | None = None
 
 
@@ -111,6 +117,35 @@ def park_failed_batch(bodies: List[str], error: BaseException) -> str | None:
         return None
 
 
+def describe_events(events: List[func.EventHubEvent]) -> dict:
+    """Where this batch sits in Event Hubs: partition and sequence-number range.
+    Comparing these ranges across invocations shows whether any batch was never delivered."""
+    seqs = [s for s in (getattr(e, "sequence_number", None) for e in events) if s is not None]
+    partition = None
+    try:
+        meta = getattr(events[0], "metadata", None) or {}
+        ctx = meta.get("PartitionContext") or {}
+        if isinstance(ctx, str):
+            ctx = json.loads(ctx)
+        partition = ctx.get("PartitionId")
+    except Exception:  # noqa: BLE001 - diagnostics only
+        partition = None
+    return {"partition": partition, "first_seq": min(seqs) if seqs else None,
+            "last_seq": max(seqs) if seqs else None, "count": len(events)}
+
+
+def record_delivery(info: dict, attempt: int) -> None:
+    """Write a tiny audit blob per delivery, independent of Application Insights."""
+    try:
+        now = datetime.now(timezone.utc)
+        name = (f"audit/date={now:%Y-%m-%d}/p{info['partition']}-{info['first_seq']}-{info['last_seq']}"
+                f"-a{attempt}.json")
+        body = dict(info, attempt=attempt, received_at=now.isoformat())
+        BlobWriter(os.environ["AzureWebJobsStorage"], LAKE_CONTAINER).write(name, json.dumps(body).encode())
+    except Exception:  # noqa: BLE001 - diagnostics must never fail the batch
+        logging.warning("Could not write delivery audit", exc_info=True)
+
+
 @app.event_hub_message_trigger(arg_name="events", event_hub_name="%EVENTHUB_NAME%",
                                connection="EVENTHUB_CONNECTION", cardinality="many",
                                consumer_group="%EVENTHUB_CONSUMER_GROUP%")
@@ -129,8 +164,15 @@ def stratoflow_stream(events: List[func.EventHubEvent], signalr: func.Out[str], 
     bodies = [e.get_body().decode("utf-8", "replace") for e in events]
     retry = getattr(context, "retry_context", None)
     attempt = (retry.retry_count if retry else 0) + 1
+    info = describe_events(events)
+    logging.info("Delivery partition=%s seq=%s-%s count=%d attempt=%d",
+                 info["partition"], info["first_seq"], info["last_seq"], info["count"], attempt)
+    record_delivery(info, attempt)
     try:
         stats = handle_event_batch(bodies, get_processor())
+        logging.info("Committed partition=%s seq=%s-%s landed=%s dead=%s dups=%s",
+                     info["partition"], info["first_seq"], info["last_seq"],
+                     stats.get("landed"), stats.get("dead_lettered"), stats.get("duplicates"))
     except Exception as err:
         logging.exception("Batch of %d events failed on attempt %d of %d", len(bodies), attempt, MAX_RETRIES + 1)
         if attempt > MAX_RETRIES:
