@@ -484,3 +484,51 @@ def test_fetch_keeps_existing_file_when_downloads_fail(tmp_path, monkeypatch):
     monkeypatch.setattr(fo, "fetch_day", lambda *a, **k: None)  # confirmed: no data in range
     fo.main(["--station", "7:Delhi", "--start", "2025-11-01", "--days", "2", "--out", str(tmp_path)])
     assert not old.exists()
+
+
+class StaleStore(MemoryStore):
+    """Answers the first `stale` lookups as if nothing were committed yet: a worker that
+    read the dedup table just before an overlapping worker committed."""
+
+    def __init__(self, inner: MemoryStore, stale: int) -> None:
+        super().__init__()
+        self.__dict__ = inner.__dict__  # share every key and mark with the other worker
+        self._stale = stale
+
+    def lookup(self, keys):
+        if self._stale > 0:
+            self._stale -= 1
+            return {}
+        return super().lookup(keys)
+
+
+def test_overlapping_concurrent_batches_land_each_event_once(tmp_path):
+    """Event Hubs moved a partition between workers: both processed sequence 50-100,
+    each inside a different batch, and both passed dedup before either committed."""
+    shared = MemoryStore()
+    stream = [reading(i, minutes=i).to_json() if i % 25 else "{truncated" for i in range(1, 151)]
+    ids = [("p0", i) for i in range(1, 151)]
+
+    a = StreamProcessor(shared, LocalWriter(tmp_path), allowed_lateness=timedelta(minutes=10))
+    a.process_batch(stream[:100], delivery_ids=ids[:100])
+    b = StreamProcessor(StaleStore(shared, stale=2), LocalWriter(tmp_path), allowed_lateness=timedelta(minutes=10))
+    res = b.process_batch(stream[49:], delivery_ids=ids[49:])
+
+    df = lake_df(tmp_path)
+    assert len(df) == df["seq"].nunique() == 144  # 150 packets, 6 truncated
+    dlq = [json.loads(line) for f in (tmp_path / "dlq").rglob("*.jsonl") for line in f.read_text().splitlines()]
+    assert len(dlq) == 6
+    assert res.duplicates == 51  # overlap 50-100: 48 readings + 3 dead letters that batch A owned
+
+
+def test_function_passes_partition_and_sequence_as_delivery_ids(tmp_path, monkeypatch):
+    import azure.functions as func
+    from azure.functions.meta import Datum
+
+    proc = StreamProcessor(MemoryStore(), LocalWriter(tmp_path))
+    monkeypatch.setattr(fa, "get_processor", lambda: proc)
+    meta = {"PartitionContext": Datum(type="json", value=json.dumps({"PartitionId": "3"}))}
+    batch = [func.EventHubEvent(body=b"{broken", sequence_number=7, trigger_metadata=meta)]
+    HANDLERS["stratoflow_stream"](batch, None, Ctx(0))
+    HANDLERS["stratoflow_stream"](batch, None, Ctx(0))  # same packet delivered again in another batch shape
+    assert proc.store.lookup({("~dlq:p3", 7)})
