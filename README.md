@@ -257,6 +257,18 @@ func azure functionapp publish "$(terraform -chdir=terraform output -raw functio
 
 Terraform creates the Function App (Linux, Consumption plan, Python 3.11) with every setting wired in: Event Hubs connection, SignalR, the lake container, the dedup table and CORS for the dashboard origins. Nothing is configured by hand.
 
+**Host the dashboard** (Azure Static Web Apps, Free; Terraform already added its URL to the Function and SignalR CORS lists)
+
+```bash
+cd dashboard && npm ci
+VITE_FUNCTION_URL="$(terraform -chdir=../terraform output -raw function_app_url)" npm run build
+npx @azure/static-web-apps-cli deploy ./dist --env production \
+    --deployment-token "$(terraform -chdir=../terraform output -raw dashboard_deploy_token)"
+terraform -chdir=../terraform output -raw dashboard_url
+```
+
+Open it, choose **Live Azure**, press **Connect**, then start the emulator.
+
 **Live load test**
 
 ```bash

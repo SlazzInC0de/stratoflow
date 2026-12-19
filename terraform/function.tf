@@ -41,7 +41,7 @@ resource "azurerm_linux_function_app" "main" {
     }
 
     cors {
-      allowed_origins = var.dashboard_origins
+      allowed_origins = local.dashboard_origins
     }
   }
 
