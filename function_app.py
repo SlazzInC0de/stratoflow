@@ -93,8 +93,9 @@ def get_processor() -> StreamProcessor:
     return _processor
 
 
-def handle_event_batch(bodies: List[str], processor: StreamProcessor) -> dict:
-    result = processor.process_batch(bodies).to_dict()
+def handle_event_batch(bodies: List[str], processor: StreamProcessor,
+                       delivery_ids: List[tuple] | None = None) -> dict:
+    result = processor.process_batch(bodies, delivery_ids=delivery_ids).to_dict()
     logging.info("Batch %s: %s", result["batch_id"], {k: v for k, v in result.items() if k != "files"})
     return result
 
@@ -172,7 +173,10 @@ def stratoflow_stream(events: List[func.EventHubEvent], signalr: func.Out[str], 
                  info["partition"], info["first_seq"], info["last_seq"], info["count"], attempt)
     record_delivery(info, attempt)
     try:
-        stats = handle_event_batch(bodies, get_processor())
+        seqs = [getattr(e, "sequence_number", None) for e in events]
+        ids = ([(f"p{info['partition']}", s) for s in seqs]
+               if info["partition"] is not None and None not in seqs else None)
+        stats = handle_event_batch(bodies, get_processor(), ids)
         logging.info("Committed partition=%s seq=%s-%s landed=%s dead=%s dups=%s",
                      info["partition"], info["first_seq"], info["last_seq"],
                      stats.get("landed"), stats.get("dead_lettered"), stats.get("duplicates"))

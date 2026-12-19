@@ -9,6 +9,7 @@ from typing import Protocol
 
 class Writer(Protocol):
     def write(self, path: str, data: bytes) -> None: ...
+    def delete(self, path: str) -> None: ...
 
 
 class LocalWriter:
@@ -23,6 +24,9 @@ class LocalWriter:
         tmp.write_bytes(data)
         os.replace(tmp, target)
 
+    def delete(self, path: str) -> None:
+        (self.root / path).unlink(missing_ok=True)
+
 
 class BlobWriter:
     def __init__(self, connection_string: str, container: str) -> None:
@@ -33,3 +37,11 @@ class BlobWriter:
 
     def write(self, path: str, data: bytes) -> None:
         self._container.upload_blob(path, data, overwrite=True)
+
+    def delete(self, path: str) -> None:
+        from azure.core.exceptions import ResourceNotFoundError
+
+        try:
+            self._container.delete_blob(path)
+        except ResourceNotFoundError:
+            pass
